@@ -92,8 +92,6 @@ Other:
 
 ## Installation
 
-If you have version 1.1.0 or earlier, remove **Kindle Pop-up Footnotes** in Preferences → Plugins before installing **Pop-up Footnotes**. calibre treats the two names as separate plugins.
-
 Download `popup-footnotes-<version>.zip` from the [latest release](https://github.com/paskal/calibre-popup-footnotes/releases/latest). In calibre, open Preferences, then Plugins, and choose "Load plugin from file".
 
 On macOS, these commands download the latest release and install it:

@@ -20,15 +20,17 @@ The plugin runs on every EPUB or AZW3 file added to the library, and on the fina
 
 - in EPUB 3 and AZW3, marks each recognised reference with `epub:type="noteref"` and each note with `epub:type="footnote"`, turning the note's block into an `<aside>` (a note that is a list item stays an `<li>`);
 - upgrades an EPUB 2 book that needs footnote markup only when calibre's EPUB output version is set to 3, keeping the NCX table of contents;
-- folds a heading containing only the note's number into the note (a heading the contents lists under a title, or one that opens a section typed as a chapter, stays), removes short back links at the end of the note (such as "Back" or "Вернуться"), and starts the note with its number as a link back when it does not already start with one;
+- folds a heading containing only the note's number into the note (a heading the contents lists under a title, or one that opens a section typed as a chapter, stays), removes short back links at the end of the note (such as "Back" or "Вернуться"; links in the later blocks of a note of several blocks inside its own footnote wrapper, and links back to a label the plugin takes as a reference only because the book types it (one standing alone in a table cell or a paragraph), are kept; a note cited only by such labels is marked and otherwise left as it is), and starts the note with its number as a link back when it does not already start with one;
 - leaves the file untouched when there is nothing to mark or reshape.
+
+If a note links back to the start of a verse instead of the reference itself, the plugin can recognise an opening link such as `† 1:3` and avoid repeating the marker.
 
 It recognises these ways of writing footnotes:
 
-- **Two-way links.** The reference links to the note and the note links back to it, also when the back link points at a wrapper around the reference or an empty anchor just before it, as in calibre's conversion of old MOBI 6 files. A reference may also link to a whole file that holds its note (`href="note16.html"`, with no `#id`) when the file holds only that note, in one element, and the note links back to the reference; when adding footnote markup, the plugin then points the reference at the note. Link targets marked with `<a name>`, as in HTML saved from Word or LibreOffice and in older Project Gutenberg books, count like ids. The reference is identified by marker text (such as `1`, `[12]`, `(3)`, `¹`, `*` or `iv`), superscript markup or a `noteref` type; a reference without superscript markup must also sit in running text. A link the book types as the way back (`role="doc-backlink"`) is never taken for the reference. Contributors can find the rules for telling the reference from the note's label in `find_pairs()` in `plugin/footnotes.py`.
+- **Two-way links.** The reference links to the note and the note links back to it, also when the back link points at a wrapper around the reference or an empty anchor just before it, as in calibre's conversion of old MOBI 6 files. A reference may also link to a whole file that holds its note (`href="note16.html"`, with no `#id`) when the file holds only that note, in one element, and the note links back to the reference; when adding footnote markup, the plugin then points the reference at the note. Link targets marked with `<a name>`, as in HTML saved from Word or LibreOffice and in older Project Gutenberg books, count like ids. The plugin recognises references by their label (such as `1`, `[12]`, `(3)`, `¹`, `*` or `iv`), superscript markup or `noteref` type. A reference without superscript markup normally appears in running text. A recognised label can stand alone in a table cell or paragraph if the book explicitly marks both the reference and the note, as Sphinx does. A link the book types as the way back (`role="doc-backlink"`) is never taken for the reference. Contributors can find the rules for telling the reference from the note's label in `find_pairs()` in `plugin/footnotes.py`.
 - **Typed one-way links.** A reference without a link back counts when the book types both the reference (`epub:type="noteref"` or `role="doc-noteref"`) and the note (`epub:type="footnote"` or `"endnote"`, or `role="doc-footnote"` or `"doc-endnote"`), as pandoc's EPUB 3 output does. A one-way symbol such as a dagger can also identify a publisher-styled note paragraph that starts with the same symbol.
-- **Publisher layouts.** A note can occupy a whole heading in its own file or continue across several paragraphs. The plugin groups recognised continuation paragraphs and points EPUB 3 citations at the whole note. It preserves the original link back. A linked phrase can also identify an endnote when the publisher supplies a numbered note in the back matter with a reciprocal quotation.
-- **Definition lists.** Notes written as `<dl><dt>[1]</dt><dd>text</dd>…</dl>`, as in some technical books. In EPUB 3 and AZW3, a list is converted only when every `<dt>` in it is a note; each `<dt>` and the `<dd>` elements after it become one note. This also covers calibre's conversion of Word documents, which writes each footnote as a list of its own.
+- **Publisher layouts.** A note can occupy a whole heading in its own file or continue across several paragraphs. In EPUB 3 and AZW3, the plugin can include quotations, verse and other blocks inside the same `<div class="footnote">`, as in Project Gutenberg books. It groups them only when they appear to form a single note. In EPUB 3 it can also redirect references to the whole note. A linked phrase can also identify an endnote when the publisher supplies a numbered note in the back matter with a reciprocal quotation.
+- **Definition lists.** Notes written as `<dl><dt>[1]</dt><dd>text</dd>…</dl>`, as in some technical books. In EPUB 3 and AZW3, a list is converted only when every `<dt>` in it is a note; each `<dt>` and the `<dd>` elements after it become one note. calibre converts each Word footnote into a separate definition list. In OpenDocument Text (ODT) conversions, a reference may point to the `<dt>` containing the label. In EPUB 3, the plugin can redirect it to the whole note even when the back link reads `←1`.
 - **calibre's FB2 conversion.** calibre converts FB2 notes to one-way links that carry the note text in a `title` attribute, with each note as a heading followed by paragraphs. The paragraphs are wrapped into the note. Such a link counts as a note only when its text is a superscript inside the link, which is how calibre writes FB2 links typed as notes (`type="note"`). Untyped FB2 notes may be missed, and untyped cross-references with superscript text inside the link may be mistaken for notes.
 
 Other ways of writing footnotes are not recognised, and unusual layouts can be misread. The tests cover the shapes above, including real calibre conversions of FB2, Word, old MOBI, HTML and Markdown books.
@@ -37,12 +39,12 @@ Some links are left alone:
 
 - links recognised as contents or index entries, ordinary links to phrases or chapters, and links to a section the book types as a chapter or a similar part (`epub:type="chapter"`, `role="doc-chapter"`);
 - notes in table cells, and blocks that hold several recognised notes at once;
-- notes longer than 6,000 characters;
+- notes whose first block exceeds 6,000 characters (if later blocks take a note over that limit, only its opening part may be marked);
 - reciprocal marker links whose direction is ambiguous, and one-way links without a recognised note layout.
 
 ## Known limitations
 
-Some layouts are known to be handled wrongly. They are rare, and none appeared in the books tested so far; each will be fixed once a book that hits it is reported. If you encounter one, please [open an issue](https://github.com/paskal/calibre-popup-footnotes/issues) with a small sample that shows the problem.
+Some layouts are known to be handled wrongly. If you encounter one, please [open an issue](https://github.com/paskal/calibre-popup-footnotes/issues) with a small sample that shows the problem.
 
 In short: some note layouts can lose text or change a note's label, and a short link at the end of a note can be removed even when its words belong to the sentence. Some notes are missed, particularly when they span several paragraphs or have several references. Ordinary sections can be mistaken for notes, and neighbouring text can be included in a note or left out of it.
 
@@ -51,13 +53,14 @@ In short: some note layouts can lose text or change a note's label, and a short 
 
 Note text or targets that can change:
 
-- Words that end a note and link back to its reference stay only when they are plain words that follow unfinished text and are followed by punctuation (`My conclusion is <a href="#r">the opposite</a>.`). Without the closing punctuation they are removed as a back link, and a back link written in that position (`Note text <a href="#r">back</a>.`) stays as text.
+- Words that end a note and link back to its reference stay only when they are plain words that follow unfinished text and are followed by punctuation (`My conclusion is <a href="#r">the opposite</a>.`). Without the closing punctuation they are removed as a back link, and a back link written in that position (`Note text <a href="#r">back</a>.`) stays as text. In the later blocks of a note inside its own footnote wrapper, and where the link leads back to a typed label standing alone (recognised only by its type), the link itself is kept, so a plain "Back" there stays in the pop-up.
 - A reference labelled `1.2` gets the label `12` in the note, and a heading `1.2` just before note 12 is folded into that note.
 - When a back link with an old `<a name>` is removed, the name can come back as an id that another element of the document already has.
 - A pre-formatted note that opens with an empty link back loses the spaces before its printed number.
 - Two headings holding the note's number, one after another (`<h2>1</h2><h3>1</h3>`), are both folded into the note.
 - A chapter heading that holds only a number, sits right before a note with the same number and is listed in the contents by that number alone (or not at all) is folded into the note.
 - In a definition-list note targeted at its `<dd>`, the reference points just after the note's number instead of at the note.
+- The plugin may change `Footnote 3: …` to `3. Footnote 3: …`.
 
 Notes that are not recognised:
 
@@ -72,11 +75,18 @@ Notes that are not recognised:
 - A note cited from a heading whose back link sits in a continuation paragraph is marked only on a second run.
 - An empty link back at the start of a note keeps the note's number outside it when the number touches the text (`<sup>1</sup>See`).
 - A note opening with more than 20 empty links before its number gets a second link back when the book is converted again.
+- References with plain labels such as `[aa]`, `(†1)`, `[*1]`, `{1}` and `68.1`, and some references in headings.
+- A link containing both a word and a symbol, or an empty link whose number is supplied by CSS.
+- When `[923]` and `[924]` both point to one note labelled `[923, 924]`, only the first reference may be marked.
+- In an AZW3 conversion, calibre may add a note's definition list to the table of contents. The plugin can then mistake the list for a chapter and skip the note.
 
 Text that can be taken for a note, or joined to one:
 
 - An untyped titled link with a superscript, pointing at an ordinary section (after calibre's FB2 conversion this looks exactly like a note).
 - Two notes in one block: two cited `<span>`s in one `<div>`, or a note written as text in a `<div>` followed by another in a child `<p>`.
+- Two notes in one paragraph can appear in the same pop-up, leaving the second reference as an ordinary link.
+- A quotation, verse or list can fall outside the pop-up. If the number and verse occupy separate list items, the pop-up may contain only the number.
+- Even inside a footnote wrapper, the plugin may omit later blocks if the combined text exceeds 6,000 characters or a block appears to start another note or section. A heading, an opening link or a label such as `[2]` can trigger this check. A note container that holds only its label (as an earlier version of the plugin left a note whose label has a line to itself) also keeps only that label; converting the original book again gives the whole note.
 - A note paragraph inside a list item that follows only one or two words of the item's own (`<li>Summary.<p id="n">…`) makes the whole item the note; after three words or more the note is that paragraph alone, also when those words are the note's own label (`<li>Note to page 5 <p id="n">…`).
 - A numbered section whose image, or an empty anchor before its figure, is a reference target with a link back; a section whose only link back sits in a `<nav>`.
 - A bibliography reference typed as `biblioref`, two whole-file references to the rows of one table, and a file holding only links back.

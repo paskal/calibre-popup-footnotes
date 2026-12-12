@@ -82,6 +82,13 @@ TARGETED = {}
 WHOLE_FILE = {}
 # Reserved fragment names in each reading document, including legacy named anchors.
 FRAGMENTS = {}
+# {(name, fragment): labels} the contents points at, without the entries calibre copied from note links; set
+# by find_pairs
+CONTENTS = {}
+# a section of the book a publisher types: never a note, whatever links to it and back
+SECTION_TYPES = {'chapter', 'part', 'volume', 'division', 'preface', 'prologue', 'epilogue', 'foreword',
+                 'introduction', 'afterword', 'conclusion', 'appendix', 'acknowledgments', 'dedication',
+                 'colophon', 'titlepage', 'toc', 'index', 'glossary', 'bibliography'}
 
 
 def unused_id(name, base):
@@ -114,6 +121,24 @@ def ntext(el):
     if t is None:
         t = TEXT_CACHE[el] = re.sub(r'\s+', '', text_of(el))
     return t
+
+
+def declared_section(el):
+    """The book types the element as a chapter or another section of its own (epub:type or a DPUB-ARIA role)."""
+    roles = {r[4:] for r in (el.get('role') or '').split() if r.startswith('doc-')}
+    return bool(SECTION_TYPES & (types_of(el) | roles))
+
+
+def declared_backlink(a):
+    """The book says the link returns from a note to its reference."""
+    return 'doc-backlink' in (a.get('role') or '').split() or 'backlink' in types_of(a)
+
+
+def hidden_inline(el):
+    """The element's own attributes hide it: hidden, or an inline display:none or visibility:hidden."""
+    return el.get('hidden') is not None or bool(re.search(
+        r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!\s*important\s*)?(?:;|$)',
+        el.get('style') or '', re.I))
 
 
 def is_note(el, marked=False):
@@ -334,7 +359,12 @@ def note_block(el, body):
         return None
     li = el.getparent()
     if li is not None and local(li) == 'li' and next((x for x in li if isinstance(x.tag, str)), None) is el:
-        el = li  # an endnote label in the first paragraph of a list item: the note is the whole item
+        # an endnote label in the first paragraph of a list item, or printed before it ("[1] <p>…", "\u0430) <p>…",
+        # "Note 1. <p>…"): the note is the whole item. A paragraph after a phrase of the item's own, three words
+        # or more, is a note inside the item
+        before = (li.text or '') + ''.join(x.tail or '' for x in el.itersiblings(preceding=True))
+        if len(re.findall(r'\w+', before)) < 3:
+            el = li
     # inside a notes list the term and its description are one note, represented by the <dt>
     for anc in [el, *el.iterancestors()]:
         if anc is body:
@@ -740,6 +770,8 @@ def find_pairs(container):
     toc = {k: v for k, v in toc.items()
            if not (v <= link_texts.get(k, set()) and all(MARKER.match(t) for t in v)
                    and not v & plain_texts.get(k, set()))}
+    CONTENTS.clear()
+    CONTENTS.update(toc)
     chapter_like = set()
 
     pairs = []
@@ -756,6 +788,8 @@ def find_pairs(container):
             if any(local(x) == 'nav' for x in a.iterancestors()) or \
                     any(local(x) == 'nav' for x in [target, *target.iterancestors()]):
                 continue
+            if declared_backlink(a):
+                continue  # the way back from a note, never a reference
             phrase = not looks_like_marker(a) and phrase_endnote(container, n, a, tgt[0], target)
             if len(ntext(a)) > MAX_REF_TEXT and not ('noteref' in types_of(a) or phrase):
                 continue
@@ -859,14 +893,17 @@ def find_pairs(container):
                 continue
             # a note holds a heading only as its leading label ("1"); a block with a real heading is a chapter or
             # a section (calibre's FB2 heading notes are the heading's siblings and are not checked here)
-            if local(block) not in HEADINGS and not declared and not reshaped_fb2 and has_title(block):
+            if local(block) not in HEADINGS and not declared and not reshaped_fb2 and (
+                    has_title(block, toc, tgt[0]) or declared_section(block) or (
+                        a in WHOLE_FILE and any(declared_section(x) for x in block.iterancestors()))):
                 continue
             if block is a or a in note_elements(block):
                 continue
             # which of two linked links is the reference: the one the book types as a noteref; else the one that
             # does not open its paragraph (a note's label does). An untyped symmetric tie has no
             # reliable direction. Use superscript and reading order only for the remaining cases.
-            if two_way and not phrase:
+            # (a back link the book declares settles it: the other link is the reference)
+            if two_way and not phrase and not any(declared_backlink(b) for b in backs):
                 b_typed = any('noteref' in types_of(b) for b in backs)
                 a_typed = 'noteref' in types_of(a) or (styled_forward and not b_typed)
                 a_open, b_open = opens_block(a), any(opens_block(b) for b in backs)
@@ -948,13 +985,29 @@ def find_pairs(container):
     return [p[:4] for p in pairs], len(shared)
 
 
-def has_title(block):
+def contents_titles(el, name, toc):
+    """What the contents calls the element or anything inside it, when that is more than a note's label
+    ("Chapter One" for a heading "1"). calibre lists a note heading under its own text, whatever the label
+    ("1", "\u0430", "****", "1.1"): an entry that only repeats the element is no title."""
+    labels = set()
+    for x in el.iter():
+        for i in targets_of(x):
+            labels |= toc.get((name, i), set())
+    own = re.sub(r'[\W_]+', '', text_of(el))
+    return {t for t in labels if not label_kind(t) and re.sub(r'[\W_]+', '', t) != own}
+
+
+def has_title(block, toc=None, name=None):
     """The block holds a heading that is not its leading marker label: a chapter or a section."""
     # (an empty anchor before the label, <a id="n"/><h3>1</h3>, does not count as content)
     first = next((x for x in block if isinstance(x.tag, str) and (text_of(x) or len(x))), None)
     for h in block.iter():
-        if local(h) in HEADINGS and not (h is first and MARKER.match(re.sub(r'\s+', '', text_of(h)))):
+        if local(h) not in HEADINGS:
+            continue
+        if not (h is first and MARKER.match(re.sub(r'\s+', '', text_of(h)))):
             return True
+        if toc and contents_titles(h, name, toc):
+            return True  # the contents gives the number a title: a chapter's own heading
     return False
 
 
@@ -1110,13 +1163,13 @@ def trailing(link, note):
 
 
 def meaningful(text):
-    """Text holds a letter, a digit, a currency sign or a mathematical sign ("\u221e", "\u00b1", "\u00a3"), not only
-    punctuation, arrows or other decoration around a link."""
+    """Text holds a letter, a digit, a currency sign or a mathematical sign ("\u221e", "\u00b1", "=", "\u00a3"),
+    not only punctuation, arrows or other decoration around a link."""
     if WORD.search(text or ''):
         return True
     for ch in text or '':
         o = ord(ch)
-        if unicodedata.category(ch) == 'Sc' or ch in '\u00ac\u00b1\u00d7\u00f7' or (
+        if unicodedata.category(ch) == 'Sc' or ch in '+=%\u2030\u00b0\u00ac\u00b1\u00d7\u00f7' or (
                 0x2200 <= o <= 0x22FF and ch not in '\u226a\u226b'):
             return True
     return False
@@ -1266,6 +1319,76 @@ def marker_text(link):
     return re.sub(r'[\[\]()\s.]', '', text_of(link)) or norm(text_of(link))
 
 
+def unwrap(el):
+    """Remove the element and keep its text and children where they were."""
+    parent, prev = el.getparent(), el.getprevious()
+    if el.text:
+        if prev is not None:
+            prev.tail = (prev.tail or '') + el.text
+        else:
+            parent.text = (parent.text or '') + el.text
+    pos = parent.index(el)
+    kids = list(el)
+    for k, kid in enumerate(kids):
+        parent.insert(pos + k, kid)
+    last = kids[-1] if kids else prev
+    if el.tail:
+        if last is not None:
+            last.tail = (last.tail or '') + el.tail
+        else:
+            parent.text = (parent.text or '') + el.tail
+    parent.remove(el)
+
+
+def inside_sentence(link):
+    """The link's words read as part of the note's sentence: plain words that follow unfinished text in their own
+    paragraph and are followed by the sentence's punctuation ("My conclusion is <a>the opposite</a>."). A link
+    back after finished text, on its own, after a line break, in brackets or holding an arrow is navigation,
+    whatever it is called."""
+    if not re.fullmatch(r"[\w\s'\u2019-]+", text_of(link)) or not WORD.search(text_of(link)):
+        return False
+    block = next((p for p in link.iterancestors() if local(p) in PROSE_BLOCKS), None)
+    if block is None:
+        return False
+    parts = []
+
+    def walk(x):
+        if x is link:
+            return True
+        if not isinstance(x.tag, str):
+            parts.append(x.tail or '')
+            return False
+        broken = local(x) == 'br' or (x is not block and local(x) in NOT_PROSE - {'a'})
+        if broken:
+            parts.append('\0')  # a line break or a block of its own ends what came before
+        parts.append(x.text or '')
+        if any(walk(kid) for kid in x):
+            return True
+        if broken:
+            parts.append('\0')
+        if x is not block:
+            parts.append(x.tail or '')
+        return False
+    walk(block)
+    if not re.search(r'[\w,;:]\s*$', ''.join(parts)):
+        return False
+    after, node = [], link
+    while node is not block:
+        after.append(node.tail or '')
+        for sib in node.itersiblings():
+            if isinstance(sib.tag, str):
+                if local(sib) == 'br' or local(sib) in NOT_PROSE - {'a'}:
+                    break
+                after.append(text_of(sib))
+            after.append(sib.tail or '')
+        else:
+            node = node.getparent()
+            continue
+        break
+    # (French sets a space before "!", "?", ";" and ":")
+    return bool(re.match(r'[.,;:!?\u2026\u3002\uff01\uff1f]|[ \u00a0\u202f][!?;:]', ''.join(after)))
+
+
 def insert_number_link(note, number, href):
     """Reuse a printed label, including one sharing its formatting span with the note text."""
     from lxml import etree
@@ -1337,6 +1460,7 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         return True
     number = marker_text(a)
     kept = []
+    returned = []  # where the back links and number headings removed below pointed
 
     # 0. an empty link back at the start takes the printed number next to it, so the steps below see the note
     # as if the book had put the number inside the link (again after step 2 removes an opening number heading)
@@ -1344,7 +1468,7 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         """None when nothing was done, else True; "dry" when a dry run found work."""
         link = opening_link(note)
         if link is None or not links_back(container, tn, link, refs) or len(link) or text_of(link) \
-                or link.get('hidden') is not None:  # a number moved into a hidden link would disappear
+                or hidden_inline(link):  # a number moved into a hidden link would disappear
             return None
         held = link.getnext()
         if held is not None and not isinstance(held.tag, str):
@@ -1413,13 +1537,24 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         rest = norm(' '.join(text_of(p) for p in (note, *descriptions))).replace(norm(text_of(gone)), '', 1)
         if opener is not None and links_back(container, tn, opener, refs):
             rest = rest.replace(norm(text_of(opener)), '', 1)  # the number label is not the note's text
+        # a printed label alone ("A", "iv", "\u00b9", or whatever its citation prints) is not the note's text
+        # either; checked on all that is left, before a plain label is taken off the front ("p. 4" is text)
+        # (punctuation the link leaves around itself does not count: "iv (<a>Ibid.</a>).")
+        left = re.sub(r'[\W_]+', '', rest)
+        label_only = label_kind(left) or (left and any(left == re.sub(r'[\W_]+', '', text_of(r)) for m, r in cites))
         rest = re.sub(r'^[\W_]*(\d{1,4}|[*\u2020\u2021\u00a7]{1,3}|[a-z])(?!\w)', '', rest)  # nor is a plain one
-        if not WORD.search(rest):
+        if not WORD.search(rest) or label_only:
             break  # the link holds all of the note's words
         if dry:
             return True
-        kept[:0] = [i for x in gone.iter() for i in targets_of(x)]
-        remove_keeping_tail(gone)
+        returned.append(resolve(container, tn, b.get('href')))
+        if inside_sentence(b):
+            # the linked words belong to the note's sentence: they stay, the link goes
+            kept[:0] = targets_of(b)
+            unwrap(b)
+        else:
+            kept[:0] = [i for x in gone.iter() for i in targets_of(x)]
+            remove_keeping_tail(gone)
         changed = True
     # 2. headings holding the note's number, right before the note or opening it
     while True:
@@ -1430,6 +1565,8 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         i = lead_position(block)
         first = block[i] if not WORD.search(block.text or '') and i < len(block) \
             and not (i and WORD.search(block[i - 1].tail or '')) else None
+        if prev is not None and isinstance(prev.tag, str) and local(prev) in HEADINGS and chapter_heading(prev, tn):
+            prev = None
         h = next((x for x in (prev, first) if x is not None and isinstance(x.tag, str) and local(x) in HEADINGS
                   and re.sub(r'[\[\]()\s.]', '', text_of(x)) == number), None)
         if h is None:
@@ -1437,6 +1574,8 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         if dry:
             return True
         kept[:0] = [i for x in h.iter() for i in targets_of(x)]
+        returned.extend(resolve(container, tn, x.get('href')) for x in h.iter('{%s}a' % XHTML_NS)
+                        if links_back(container, tn, x, refs))
         remove_keeping_tail(h)
         changed = True
     # 3. the note starts with its number as a link back
@@ -1448,7 +1587,13 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
     if link is None or not links_back(container, tn, link, refs):
         if dry:
             return True
-        rid = next(iter(ref_ids(a)), None)
+        # the citation the note's back links return to (those removed above, else one still in the note),
+        # else the first one
+        returned = returned or [resolve(container, tn, x.get('href')) for part in (note, *descriptions)
+                                for x in part.iter('{%s}a' % XHTML_NS) if links_back(container, tn, x, refs)]
+        n, a = next(((m, r) for m, r in cites if any((m, i) in returned for i in ref_ids(r))), (n, a))
+        number = number or marker_text(a)  # an image-only first citation prints no label: take this one's
+        rid = next((i for i in sorted(ref_ids(a)) if (n, i) in returned), None) or next(iter(ref_ids(a)), None)
         if rid is None:
             rid = unused_id(n, 'fnref-' + (note.get('id') or 'note'))
             a.set('id', rid)
@@ -1484,6 +1629,15 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
     if mark and container.book_type == 'epub' and direct_note_links(container, tn, note, cites, refs, dry):
         return True
     return changed
+
+
+def chapter_heading(h, name):
+    """A number heading right before a note is a chapter's own when the contents lists it under a title
+    ("Chapter 1"; calibre lists a note heading "1" as "1"), or when it opens a section the book types as a
+    chapter. Both hold whatever tidying does to the notes around it."""
+    if contents_titles(h, name, CONTENTS):
+        return True
+    return any(declared_section(x) and at_document_start(h, x) for x in h.iterancestors())
 
 
 def marker_back_link(container, n, a, tgt, ids, bodies):
@@ -1658,6 +1812,14 @@ def opens_with_label(el, kinds):
     # "a.", not raised ("<sup><i>n</i> + 1</sup>" is not a label)
     whole_sup = bool(raised) and raised[0] is not None and re.sub(r'\s+', '', text_of(raised[0])) == label and \
         not any(isinstance(x.tag, str) and local(x) in CONTENT for x in raised[0].iter())
+    if whole_sup and label_kind(label) not in kinds:
+        # a raised number of another kind that runs straight into a word is the word's own ("<sup>14</sup>C")
+        node = raised[0]
+        while not node.tail and node.getnext() is None and node.getparent() is not el:
+            node = node.getparent()
+        nxt = node.getnext()
+        after = node.tail or (text_with_breaks(nxt) if nxt is not None and isinstance(nxt.tag, str) else '')
+        whole_sup = not re.match(r'\w', after)
     return label_kind(label) in kinds or whole_sup or \
         bool(re.fullmatch(r'[*†‡]{1,3}', re.sub(r'[\[\]().:]', '', label)))
 

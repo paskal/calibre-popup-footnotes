@@ -97,7 +97,9 @@ class Footnotes(unittest.TestCase):
         return os.path.join(self.tmp.name, name)
 
     def fix(self, docs, toc=None):
-        src, dst = self.path('in.epub'), self.path('out.epub')
+        # a fresh output path for each call: a run that writes nothing must not leave an earlier run's book
+        self.calls = getattr(self, 'calls', 0) + 1
+        src, dst = self.path('in.epub'), self.path('out-%d.epub' % self.calls)
         make_epub(src, docs, toc)
         pairs, notes = footnotes.fix_file(src, dst, log=lambda m: None, epub_version='3')
         if pairs:
@@ -537,7 +539,7 @@ class Footnotes(unittest.TestCase):
                               ('1', '2.<br/>Second note.'), ('<sup>A</sup>', '<sup>B</sup>Second note.'),
                               ('<sup>I</sup>', '<sup>II</sup>Second note.'), ('1', '* Second note.'),
                               ('1', '<sup>*</sup> Second note.'), ('<sup>1:</sup>', '2: Second note.'),
-                              ('[\u2020]', '[\u2021] Second note.'), ('1', '<sup><a id="x2"></a>2</sup>Second note.'),
+                              ('<sup>[\u2020]</sup>', '[\u2021] Second note.'), ('1', '<sup><a id="x2"></a>2</sup>Second note.'),
                               ('1', '<span class="num"><a id="x2"></a>2</span>Second note.')]:
             with self.subTest(second=second):
                 docs = [('text.html', '<p>Here <a id="r" href="notes.html#n">%s</a>.</p>' % cited),
@@ -613,7 +615,8 @@ class Footnotes(unittest.TestCase):
                 docs = [('text.html', '<p>A <a id="r" href="n.html#n"><sup>%s</sup></a> and again '
                                       '<a href="n.html#n"><sup>%s</sup></a>.</p>' % (label, label)),
                         ('n.html', '<p><a id="n" href="text.html#r">%s</a> The note itself.</p>' % label)]
-                _, _, dst = self.fix(docs)
+                pairs, notes, dst = self.fix(docs)
+                self.assertEqual((pairs, notes), (2, 1))
                 out = read_docs(dst)[0]['text.html']
                 self.assertEqual(count(NOTEREF, {'t': out}), 2)
                 self.assertNotIn('href="n.html#n"', out)

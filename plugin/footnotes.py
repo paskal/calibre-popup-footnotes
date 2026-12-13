@@ -95,6 +95,43 @@ LANDINGS = {}
 LABELLED = {}
 # typed labels that stand alone (a table cell, a line of links) and were taken as references, set by find_pairs
 ALONE = set()
+# labels that are not markers by their spelling alone: "[aa]", "{268}", "(\u20201)", "[*1]", "[A]", "68.1". A link
+# with one is a reference only when its note opens with the same label in a link back to it; find_pairs lists
+# those links here
+ECHO_LABEL = re.compile(r'[\[({](?:\d{1,4}|[a-z]{1,3}|[A-Z]|[*\u2020\u2021\u00a7\u00b6#]{1,3}\d{0,4})[\])}]\.?|\d{1,4}\.\d{1,3}')
+ECHOED = set()
+# references whose note counts only by the newer rules (a label the note repeats, a plain reference in a heading to
+# a note only its wrapper names): such a note keeps every link, see tidy_note. Set by find_pairs
+NEWLY = set()
+# what a book may type a link or its destination as that is not a note
+OTHER_LINKS = {'biblioref', 'glossref', 'doc-biblioref', 'doc-glossref', 'index-locator', 'index-xref-preferred',
+               'index-xref-related', 'doc-pagebreak', 'pagebreak'}
+OTHER_PLACES = {'bibliography', 'biblioentry', 'glossary', 'glossterm', 'glossdef', 'index', 'doc-bibliography',
+                'doc-biblioentry', 'doc-glossary', 'doc-index', 'doc-chapter', 'chapter', 'math', 'figure'}
+
+
+def typed_otherwise(a, *places, chapters=False):
+    """The book types the link, or one of the places (with what is around each), as something that is not a
+    note: a citation and its bibliography entry, a glossary term, an index locator, a formula; with chapters, a
+    chapter as well."""
+    def kinds(x):
+        return types_of(x) | set((x.get('role') or '').split())
+    other = OTHER_PLACES if chapters else OTHER_PLACES - {'doc-chapter', 'chapter'}
+    return bool(OTHER_LINKS & kinds(a)) or any(
+        other & kinds(x) for el in places if el is not None for x in (el, *el.iterancestors()))
+
+
+def main_text(el):
+    """The book marks the element as its main text or as a section of it: <main>, role="main", bodymatter, a
+    chapter."""
+    return local(el) == 'main' or 'main' in (el.get('role') or '').split() or 'bodymatter' in types_of(el) \
+        or declared_section(el)
+
+
+# elements the table of contents points at, for one find_pairs run
+LISTED = set()
+# elements any link of the book points at, for one find_pairs run
+LINKED = set()
 
 # a section of the book a publisher types: never a note, whatever links to it and back
 SECTION_TYPES = {'chapter', 'part', 'volume', 'division', 'preface', 'prologue', 'epilogue', 'foreword',
@@ -176,9 +213,19 @@ def is_superscript(a):
 
 
 def looks_like_marker(a):
-    """A note reference: marker text ("1", "[2]", "*", "iv"), a link that is all superscript, or one the
-    book already types as a noteref."""
-    return 'noteref' in types_of(a) or bool(MARKER.match(text_of(a))) or is_superscript(a)
+    """A note reference: marker text ("1", "[2]", "*", "iv"), a link that is all superscript, one the
+    book already types as a noteref, or one whose label its note repeats (ECHOED)."""
+    return 'noteref' in types_of(a) or bool(MARKER.match(text_of(a))) or is_superscript(a) or a in ECHOED
+
+
+def marked_word(a):
+    """The link wraps one word and, in an element of its own at the end, a note mark: <a>law.<span>*</span></a>."""
+    last = a[-1] if len(a) else None
+    if last is None or not isinstance(last.tag, str) or local(last) not in {'span', 'sup', 'small', 'b', 'i', 'em', 'strong'} \
+            or (last.tail or '').strip() or not re.fullmatch(r'[*\u2020\u2021\u00a7\u00b6]{1,3}', ntext(last)):
+        return False  # (a number there can be part of the word: CO<sub>2</sub>)
+    word = text_of(a)[:-len(text_of(last))] if text_of(last) else ''
+    return bool(re.fullmatch(r'[^\W\d_][\w\u2019\'-]{0,29}[.,;:!?\u201d\u2019"\')]{0,3}', word))
 
 
 def prose_of(el):
@@ -455,6 +502,53 @@ def standalone_note_heading(el):
     return link is not None and MARKER.fullmatch(ntext(link)) and WORD.search(prose_of(el)) is not None
 
 
+SPLIT = {}
+
+
+def split_parts(block):
+    """The label block and the text block of a note whose target is an anchor in a block of its own:
+    <div><a id="n"/></div><div><a href="#ref">[1]</a></div><div class="note">text</div>, as Project Gutenberg's
+    converter wraps the loose anchor and label of an older HTML note. Empty for any other block. Cached for one
+    find_pairs run."""
+    parts = SPLIT.get(block)
+    if parts is None:
+        parts = ()
+        if anchors_only(block) and note_wrapper(block) is None:
+            label = block.getnext()
+            text = label.getnext() if label is not None else None
+            if text is not None and all(isinstance(x.tag, str) and local(x) in {'div', 'p'} for x in (label, text)) \
+                    and not (label.tail or '').strip() and len(label) == 1 and local(label[0]) == 'a' \
+                    and label[0].get('href') and ntext(label) == ntext(label[0]) and MARKER.fullmatch(ntext(label)) \
+                    and any(NOTE_WRAPPER.fullmatch(c) for c in (text.get('class') or '').lower().split()) \
+                    and WORD.search(text_of(text)) and opening_link(text) is None \
+                    and not any(isinstance(x.tag, str) and (
+                        local(x) in HEADINGS or x in LISTED or x in LINKED or declared_note(x) or main_text(x)
+                        or types_of(x) & HEADING_TYPES or 'heading' in (x.get('role') or '').split())
+                        for part in (label, text) for x in part.iter()):
+                parts = (label, text)
+        SPLIT[block] = parts
+    return parts
+
+
+def split_label(note):
+    """The label link of a note an earlier run built from an anchor block, a label block and a text block; None
+    for any other note. The label block may hold empty anchors besides the link: the id of a heading that was
+    folded into the note is kept in one."""
+    kids = [k for k in note if isinstance(k.tag, str)]
+    if len(kids) < 3 or (note.text or '').strip() or not anchors_only(kids[0]) or local(kids[1]) not in {'div', 'p'}:
+        return None
+    links = [x for x in kids[1] if not (isinstance(x.tag, str) and empty_anchor(x))]
+    if len(links) != 1 or not isinstance(links[0].tag, str) or local(links[0]) != 'a' or not links[0].get('href') \
+            or ntext(kids[1]) != ntext(links[0]):
+        return None
+    return links[0]
+
+
+def was_split(note):
+    """A note an earlier run built from an anchor block, a label block and a text block."""
+    return split_label(note) is not None
+
+
 def note_parts(block):
     """The top-level elements that end up inside the pop-up."""
     if local(block) in HEADINGS:
@@ -463,7 +557,7 @@ def note_parts(block):
         return [s for s in heading_note(block) if isinstance(s.tag, str)]
     if local(block) == 'dt':
         return dt_group(block)
-    return [block]
+    return [block, *split_parts(block)]
 
 
 def note_elements(block):
@@ -538,7 +632,42 @@ def ref_ids(a):
         if prev is not None and local(prev) == 'a' and (prev.get('id') or prev.get('name')) and \
                 not prev.get('href') and not text_of(prev) and not (prev.tail or '').strip():
             out.update(i for i in (prev.get('id'), prev.get('name')) if i)
+    # (the anchor a split note's label returns to, when find_pairs has settled that this link is its reference)
+    out |= SPLIT_REFS.get(a, set())
     return out
+
+
+SPLIT_REFS = {}
+
+
+def ids_before(a):
+    """Ids of the empty anchors in a block of their own right before the block that holds only this link
+    (Project Gutenberg's converter wraps the loose anchor and the loose link of an older HTML book in a <div>
+    each). A page break is a place in the book, not the reference's anchor."""
+    el = a
+    while True:
+        p = el.getparent()
+        if p is None or local(p) not in {'sup', 'span', 'small', 'b', 'i', 'em', 'strong'} or len(p) != 1 \
+                or (p.text or '').strip() or (el.tail or '').strip():
+            break
+        el = p
+    holder = el.getparent()
+    if holder is None or local(holder) not in {'div', 'p'} or len(holder) != 1 or (holder.text or '').strip() \
+            or (el.tail or '').strip():
+        return set()
+    before = holder.getprevious()
+    if before is None or not anchors_only(before):
+        return set()
+    return {i for x in before if 'pagebreak' not in types_of(x) and 'doc-pagebreak' not in (x.get('role') or '').split()
+            for i in (x.get('id'), x.get('name')) if i}
+
+
+def anchors_only(block):
+    """A <div> or <p> holding nothing but empty anchors, with no text after it."""
+    # (the cheap tests first: the block before a link can be a long one)
+    return isinstance(block.tag, str) and local(block) in {'div', 'p'} and 0 < len(block) <= 4 \
+        and not (block.text or '').strip() and not (block.tail or '').strip() \
+        and all(isinstance(x.tag, str) and empty_anchor(x) and not (x.tail or '').strip() for x in block)
 
 
 def whole_file_targets(container, roots, bodies, ids, toc):
@@ -703,6 +832,43 @@ def find_pairs(container):
     LANDINGS.clear()
     LABELLED.clear()
     ALONE.clear()
+    SPLIT.clear()
+    SPLIT_REFS.clear()
+    ECHOED.clear()
+    NEWLY.clear()
+    for n, root in roots.items():
+        for a in root.iter('{%s}a' % XHTML_NS):
+            if not a.get('href') or MARKER.match(text_of(a)):
+                continue
+            # the label in one of the spellings above, or a mark that closes a link around the word before it
+            # ("<a>Josephus;<span>*</span></a>"): the note then opens with any link back ("[BACK]")
+            spelled = bool(ECHO_LABEL.fullmatch(ntext(a)))
+            if not spelled and not marked_word(a):
+                continue
+            # (a link the book types as something else, a citation or a glossary term, is that)
+            if typed_otherwise(a, a.getparent()) or declared_backlink(a):
+                continue
+            dest = resolve(container, n, a.get('href'))
+            target = ids.get(dest) if dest else None
+            if target is None or opens_block(a) or not in_running_text(a) or any(
+                    local(x) == 'nav' for x in a.iterancestors()):
+                continue
+            block = note_block(target, bodies.get(dest[0]))
+            if block is None or typed_otherwise(a, target, block, chapters=True):
+                continue  # a bibliography or glossary entry, a formula or a chapter, whatever links it has
+            # (a word with a mark needs the book to name the note: the mark alone could be part of the word)
+            if not spelled and not (styled_note(block) or declared_note(block) or note_wrapper(block) is not None):
+                continue
+            label = opening_link(block)
+            # (the same label with its inner punctuation: "68.1" is not "6.81")
+            if label is not None and label is not a and (
+                    not spelled or label_core(ntext(label)) == label_core(ntext(a))) and \
+                    resolve(container, dest[0], label.get('href')) in {(n, i) for i in ref_ids(a)}:
+                ECHOED.add(a)
+                # (a superscript label, or one the book types as a reference to a note it does not declare,
+                # counted before; after a conversion both sides are typed)
+                if not is_superscript(a) and not ('noteref' in types_of(a) and not declared_note(block)):
+                    NEWLY.add(a)
     whole = whole_file_targets(container, roots, bodies, ids, toc)
 
     def target_of(n, a):
@@ -743,9 +909,12 @@ def find_pairs(container):
     # calibre's own inline contents page (its AZW3 output adds one) mirrors the contents; calibre marks its body,
     # and the mark survives the EPUB 3 upgrade, which removes the guide
     generated_toc = {n for n, b in bodies.items() if b is not None and b.get('id') == 'calibre_generated_inline_toc'}
+    LINKED.clear()
     for n, root in roots.items():
         for a in root.iter('{%s}a' % XHTML_NS):
             tgt = target_of(n, a)
+            if tgt is not None and tgt in ids:
+                LINKED.add(ids[tgt])
             # superscript references: what calibre copies into a contents it builds from links (a Word document
             # without headings, Markdown or HTML with few chapters). Contents and navigation entries are not
             # superscript. A whole-file entry is a copy only of a link from another file to that file's start:
@@ -788,6 +957,25 @@ def find_pairs(container):
                    and not v & plain_texts.get(k, set()))}
     CONTENTS.clear()
     CONTENTS.update(toc)
+    LISTED.clear()
+    LISTED.update(ids[k] for k in toc if k in ids)
+    SPLIT.clear()  # (asked for above, before the contents and the labels were known)
+    # a reference split like its note: the link alone in its block, its anchor alone in the block before. The
+    # anchor is the reference's only when the label of a split note returns to it
+    for n, root in roots.items():
+        for a in root.iter('{%s}a' % XHTML_NS):
+            before = ids_before(a) if a.get('href') and looks_like_marker(a) else None
+            if not before:
+                continue
+            dest = resolve(container, n, a.get('href'))
+            target = ids.get(dest) if dest else None
+            block = note_block(target, bodies.get(dest[0])) if target is not None else None
+            parts = split_parts(block) if block is not None else ()
+            # (a note an earlier run put together keeps its label block)
+            label = parts[0][0] if parts else split_label(block) if block is not None else None
+            back = resolve(container, dest[0], label.get('href')) if label is not None else None
+            if back is not None and back[0] == n and back[1] in before:
+                SPLIT_REFS[a] = {back[1]}
     chapter_like = set()
 
     pairs = []
@@ -807,7 +995,7 @@ def find_pairs(container):
             if declared_backlink(a):
                 continue  # the way back from a note, never a reference
             phrase = not looks_like_marker(a) and phrase_endnote(container, n, a, tgt[0], target)
-            if len(ntext(a)) > MAX_REF_TEXT and not ('noteref' in types_of(a) or phrase):
+            if len(ntext(a)) > MAX_REF_TEXT and not ('noteref' in types_of(a) or phrase or a in ECHOED):
                 continue
             # the contents points at the link's target: a chapter (with one exception, below)
             target_in_toc = tgt in toc
@@ -849,7 +1037,16 @@ def find_pairs(container):
             opener = opening_link(block) if block is not None and backs else None
             note_label = opener is not None and opener in backs and marker_text(opener) == marker_text(a)
             styled_forward = (publisher_ref and note_label and styled_note(block) and not publisher_reference(opener))
-            heading_ref = in_heading and note_label and (styled_note(block) or declared_note(block)) and not opens_block(a)
+            # (the class that names the note may sit on the wrapper around its paragraph: <div class="footnote"><p>)
+            # (not when the book types the link or the note as something else: a citation in a heading)
+            by_wrapper = in_heading and note_label and not opens_block(a) and not styled_note(block) \
+                and note_wrapper(block) is not None and not typed_otherwise(a, target, block)
+            heading_ref = in_heading and note_label and not opens_block(a) and (
+                styled_note(block) or declared_note(block) or by_wrapper)
+            # (a note the book declares counted before; after a conversion the reference is typed as well)
+            if by_wrapper and not supped \
+                    and not (declared_note(block) and 'noteref' not in types_of(a)):
+                NEWLY.add(a)
             two_way = has_back and (supped or not in_heading or heading_ref)
             # a note the book declares, or a reference it types, is not second-guessed by the contents
             declared = 'noteref' in types_of(a) or (block is not None and declared_note(block))
@@ -937,7 +1134,8 @@ def find_pairs(container):
                 b_sup = any(is_superscript(b) and MARKER.match(re.sub(r'\s+', '', text_of(b))) for b in backs)
                 # the pair reads both ways only when the back link is itself a note marker with the id the
                 # reference points at
-                symmetric = any(tgt[1] in ref_ids(b) and looks_like_marker(b) for b in backs)
+                # (a label in a block of its own with the note's text in the next one is the note's side)
+                symmetric = not split_parts(block) and any(tgt[1] in ref_ids(b) and looks_like_marker(b) for b in backs)
                 if a_typed != b_typed:
                     if not a_typed:
                         continue
@@ -1147,7 +1345,7 @@ def opening_link(note):
             if WORD.search(kid.tail or ''):
                 return 'words'
         return None
-    for part in dt_group(note) if local(note) == 'dt' else (note,):
+    for part in dt_group(note) if local(note) == 'dt' else (note, *split_parts(note)):
         found = walk(part)
         if found is not None:
             return None if isinstance(found, str) else found
@@ -1277,9 +1475,11 @@ def direct_note_links(container, tn, note, cites, refs, dry):
                 continue
             label = marker_text(opener)
             # (calibre's ODT conversion prints an arrow in the link back: "\u21901")
-            # ("Footnote 3", as insert_number_link links it)
+            # ("Footnote 3", as insert_number_link links it; and whatever opens the note of a reference that
+            # counts by its note's link back: "[BACK]")
             if not (label_kind(label.lstrip('\u2190\u2191\u21a9')) or re.fullmatch(r'[A-Z]{1,3}', label)
-                    or re.fullmatch(r'(?:%s)\d{1,4}' % NOTE_WORD, label, re.I)):
+                    or ECHO_LABEL.fullmatch(ntext(opener)) or re.fullmatch(r'(?:%s)\d{1,4}' % NOTE_WORD, label, re.I)
+                    or any(ref in ECHOED for _, ref in matching)):
                 continue
             # the note holds more than its label: words besides the label (fresh text: tidy_note may just have
             # moved the label into the opener), or an illustration outside the label and a short return link
@@ -1649,8 +1849,12 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
                 break
     later = [c for c in note if isinstance(c.tag, str) and local(c) in WRAPPED_BLOCKS and c is not first] if wrapped else []
     lone = {(m, i) for m, r in cites if r in ALONE for i in ref_ids(r)}
+    # a note that counts only by the newer rules (NEWLY, or a note split over three blocks) keeps every link too:
+    # until those rules, nothing in it was a link back, and a locator at its end ("Compare p. 47") would go with
+    # its words
+    untouched = all(r in NEWLY for m, r in cites) or bool(split_parts(note)) or was_split(note)
     def kept_whole(x):
-        return resolve(container, tn, x.get('href')) in lone or any(
+        return untouched or resolve(container, tn, x.get('href')) in lone or any(
             x is part or part in x.iterancestors() for part in (*later, *(descriptions if wrapped else ())))
     while True:
         opener = opening_link(note)
@@ -2015,10 +2219,13 @@ def rest_of_wrapper(container, block, starts, name, toc, kinds, cited, head=()):
     if note_wrapper(block) is None or any((name, i) in toc for i in targets_of(block.getparent())):
         return None  # (a wrapper the contents lists is a chapter, whatever its class)
     # the note opens its wrapper; a heading holding only a label may stand before it (tidy_note folds it in)
+    number = marker_text(cited[0][1]) if cited else ''
     for el in block.itersiblings(preceding=True):
+        # (a label of any kind, or the note's own number as tidy_note compares it before folding the heading)
         if (el.tail or '').strip() or (isinstance(el.tag, str) and not (
-                local(el) in HEADINGS and label_kind(text_of(el)) and not chapter_heading(el, name)
-                and not declared_section(el))):
+                local(el) in HEADINGS and (label_kind(text_of(el)) or (
+                    number and re.sub(r'[\[\]()\s.]', '', text_of(el)) == number))
+                and not chapter_heading(el, name) and not declared_section(el))):
             return None
     if (block.tail or '').strip() or any((x.tail or '').strip() for x in head):
         return None
@@ -2121,6 +2328,9 @@ def note_continuations(container, pairs, toc):
             if tn == name:
                 cited_by.setdefault(b, []).append((n, a))
         for block in starts:
+            if split_parts(block):
+                groups[block] = list(split_parts(block))  # the anchor's block, then the label and the text
+                continue
             if local(block) not in {'p', 'aside', 'div', 'section'}:
                 continue
             if local(block) in {'div', 'section'} and note_wrapper(block) is None:
@@ -2205,12 +2415,34 @@ def grouped_notes(container):
     """A note that exceeds the limit with its continuations is left intact in every output format."""
     pairs, shared = find_pairs(container)
     groups = note_continuations(container, pairs, toc_targets(container)) if pairs else {}
+    # (note_text of a split note already holds its label and text blocks)
     oversized = {block for block, following in groups.items()
-                 if sum(len(note_text(el)) for el in [block, *following] if isinstance(el.tag, str)) > MAX_NOTE_TEXT}
+                 if sum(len(note_text(el)) for el in [block, *following]
+                        if isinstance(el.tag, str) and not any(el is x for x in split_parts(block))) > MAX_NOTE_TEXT}
     if oversized:
         pairs = [p for p in pairs if p[3] not in oversized]
         for block in oversized:
             del groups[block]
+    # a reference that counts only by the newer rules stays an ordinary link when all its note would hold is
+    # labels ("[hv] {268}", the verse after it left outside by the checks above): the link leads to the note
+    # in its place, as before
+    cited = {}
+    for p in pairs:
+        cited.setdefault(p[3], []).append(p[1])
+    bare = set()
+    for block, refs in cited.items():
+        # (a reference the book types counted before, whatever its note holds)
+        if all(a in NEWLY and 'noteref' not in types_of(a) for a in refs) and not split_parts(block):
+            text = ' '.join(note_text(el) for el in [block, *groups.get(block, ())] if isinstance(el.tag, str))
+            opener = opening_link(block)
+            if opener is not None:
+                text = text.replace(norm(text_of(opener)), ' ', 1)
+            if not re.search(r'\w', ECHO_LABEL.sub(' ', text)):
+                bare.add(block)
+    if bare:
+        pairs = [p for p in pairs if p[3] not in bare]
+        for block in bare:
+            groups.pop(block, None)
     return pairs, shared, groups
 
 

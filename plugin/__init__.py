@@ -12,7 +12,7 @@ class PopupFootnotes(FileTypePlugin):
                    'the book to EPUB again.')
     supported_platforms = ['windows', 'osx', 'linux']
     author = 'Dmitry Verkhoturov'
-    version = (1, 3, 0)
+    version = (1, 3, 1)
     minimum_calibre_version = (7, 0, 0)
     file_types = {'epub', 'azw3'}
     on_import = True

@@ -854,6 +854,44 @@ class Footnotes(unittest.TestCase):
         _, _, dst = self.fix(docs)
         self.assertIn('href="text.html#r">1</a><p>', read_docs(dst)[0]['notes.html'])
 
+    def test_label_in_words_is_linked_instead_of_printing_the_number_twice(self):
+        ref = '<p>Here<a epub:type="noteref" href="#n">3</a> it is.</p>'
+        for note, want in (
+                ('<p><span id="l">Footnote 3</span>: Kandel 1991.</p>', '<span id="l"><a href="text.html#fnref-n">Footnote 3</a></span>: Kandel'),
+                ('<p>Footnote 3: Kandel 1991.</p>', '<p><a href="text.html#fnref-n">Footnote 3</a>: Kandel'),
+                ('<p>[Note 3: Kandel 1991.]</p>', '<p>[<a href="text.html#fnref-n">Note 3</a>: Kandel'),
+                ('<p><b>Anm. 3</b>: Kandel 1991.</p>', '<b><a href="text.html#fnref-n">Anm. 3</a></b>: Kandel'),
+                # words that only happen to end in the number are the note's text
+                ('<p>Chapter 3 has the proof.</p>', '<a href="text.html#fnref-n">3</a>. Chapter 3 has'),
+                ('<p>Chapter 3: the revolt.</p>', '<a href="text.html#fnref-n">3</a>. Chapter 3: the'),
+                ('<p>John 3:16 is the verse meant.</p>', '<a href="text.html#fnref-n">3</a>. John 3:16'),
+                ('<p>Note 3:16 is the time.</p>', '<a href="text.html#fnref-n">3</a>. Note 3:16'),
+                ('<p>Footnote 31: Kandel 1991.</p>', '<a href="text.html#fnref-n">3</a>. Footnote 31:'),
+                ('<p><i>Table 3</i> has the figures: all of them.</p>', '<a href="text.html#fnref-n">3</a>. <i>Table 3</i> has')):
+            with self.subTest(note=note):
+                docs = [('text.html', '<div %s>%s<aside id="n" epub:type="footnote">%s</aside></div>' % (EP, ref, note))]
+                pairs, _, dst = self.fix(docs)
+                self.assertEqual(pairs, 1)
+                out = read_docs(dst)[0]['text.html']
+                self.assertIn(want, out)
+                self.assertEqual(out.count('#fnref-n"'), 1)
+
+    def test_reference_to_a_paragraph_of_a_note_labelled_in_words_opens_the_whole_note(self):
+        docs = [('text.html', '<div %s><p>Here<a id="r" epub:type="noteref" href="#fn3">3</a> it is.</p>'
+                              '<aside epub:type="footnote" id="x"><p id="fn3">Footnote 3: Kandel 1991.</p></aside></div>' % EP)]
+        pairs, _, dst = self.fix(docs)  # (checks that a second run changes nothing)
+        self.assertEqual(pairs, 1)
+        self.assertRegex(read_docs(dst)[0]['text.html'], r'<a id="r"[^>]*href="(text.html)?#x"')
+        # a label in words that ends in a letter or a symbol is left alone: the number is printed before it, as before
+        for mark in ('a', '*'):
+            with self.subTest(mark=mark):
+                docs = [('text.html', '<div %s><p>Here<a id="r" epub:type="noteref" href="#fn3">%s</a> it is.</p>'
+                                      '<aside epub:type="footnote" id="x"><p id="fn3">Note %s: The text.</p></aside></div>' % (EP, mark, mark))]
+                pairs, _, dst = self.fix(docs)
+                out = read_docs(dst)[0]['text.html']
+                self.assertRegex(out, r'<a id="r"[^>]*href="(text.html)?#x"')
+                self.assertNotIn('>Note %s</a>' % mark, out)
+
     def test_symbol_before_a_removed_back_link_is_kept(self):
         docs = [('text.html', '<p>Body<sup><a id="r" href="notes.html#n">1</a></sup> text.</p>'),
                 ('notes.html', '<div id="n"><p>The area is</p><p>\u221e <a href="text.html#r">Back</a></p></div>')]

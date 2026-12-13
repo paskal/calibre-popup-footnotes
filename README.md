@@ -60,7 +60,7 @@ Note text or targets that can change:
 - Two headings holding the note's number, one after another (`<h2>1</h2><h3>1</h3>`), are both folded into the note.
 - A chapter heading that holds only a number, sits right before a note with the same number and is listed in the contents by that number alone (or not at all) is folded into the note.
 - In a definition-list note targeted at its `<dd>`, the reference points just after the note's number instead of at the note.
-- The plugin may change `Footnote 3: …` to `3. Footnote 3: …`.
+- If a previous conversion added a duplicate number, as in `3. Footnote 3:`, converting the processed copy again may leave both numbers in place.
 
 Notes that are not recognised:
 

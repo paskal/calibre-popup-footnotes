@@ -44,6 +44,9 @@ NOTE_TYPES = {'footnote', 'endnote', 'rearnote'}
 NOTE_ROLES = {'doc-footnote', 'doc-endnote'}
 BRACKETED = re.compile(r'^[\[(]\d{1,4}[\])]$')
 ROLE_TYPES = {'doc-noteref': 'noteref', 'doc-footnote': 'footnote', 'doc-endnote': 'endnote'}
+# the word a note's own label may open with: "Footnote 3:", "Anm. 3:", "Note 3:"
+NOTE_WORD = (r'(?:foot|end)?notes?|fn|fu(?:\u00df|ss)noten?|anm(?:erkung)?|nota|noot|voetnoot|remarque|'
+             r'\u043f\u0440\u0438\u043c(?:\u0435\u0447\u0430\u043d\u0438\u0435)?|\u0441\u043d\u043e\u0441\u043a\u0430')
 
 
 def local(el):
@@ -1274,7 +1277,9 @@ def direct_note_links(container, tn, note, cites, refs, dry):
                 continue
             label = marker_text(opener)
             # (calibre's ODT conversion prints an arrow in the link back: "\u21901")
-            if not (label_kind(label.lstrip('\u2190\u2191\u21a9')) or re.fullmatch(r'[A-Z]{1,3}', label)):
+            # ("Footnote 3", as insert_number_link links it)
+            if not (label_kind(label.lstrip('\u2190\u2191\u21a9')) or re.fullmatch(r'[A-Z]{1,3}', label)
+                    or re.fullmatch(r'(?:%s)\d{1,4}' % NOTE_WORD, label, re.I)):
                 continue
             # the note holds more than its label: words besides the label (fresh text: tidy_note may just have
             # moved the label into the opener), or an illustration outside the label and a short return link
@@ -1482,16 +1487,24 @@ def insert_number_link(note, number, href):
     from lxml import etree
     inline = {'sup', 'span', 'b', 'strong', 'i', 'em', 'small'}
     prefix = re.compile(r'\s*([\[(]?%s[\])]?\.?)(?=\s|$)' % re.escape(number))
+    # a label in words, "Footnote 3:", is linked whole; the colon may follow the element that holds the label
+    worded = re.compile(r'(\s*\[?)((?:%s)\.?\s+%s)(?=:|$)' % (NOTE_WORD, re.escape(number)), re.I)
     block = lead_block(note)
     i = lead_position(block)
     text = (block[i - 1].tail if i else block.text) or ''
     original = block, i, text
+    before = None
     link = etree.Element('{%s}a' % XHTML_NS)
     link.set('href', href)
     while True:
         match = prefix.match(text)
         if match:
             link.text, link.tail = match.group(1), text[match.end():]
+            break
+        match = worded.match(text) if number.isdigit() else None  # ("Note a:" stays as it was)
+        after = (text[match.end():] or (i == len(block) and block is not original[0] and block.tail) or '') if match else ''
+        if after[:1] == ':' and not after[1:2].isdigit():  # ("Note 3:16" is the note's text)
+            before, link.text, link.tail = match.group(1) or None, match.group(2), text[match.end():]
             break
         kid = block[i] if not text.strip() and i < len(block) else None
         if kid is None or local(kid) not in inline:
@@ -1504,9 +1517,9 @@ def insert_number_link(note, number, href):
             break
         block, i, text = kid, 0, kid.text or ''
     if i:
-        block[i - 1].tail = None
+        block[i - 1].tail = before
     else:
-        block.text = None
+        block.text = before
     block.insert(i, link)
     return link
 

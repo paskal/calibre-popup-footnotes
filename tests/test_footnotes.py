@@ -2033,6 +2033,486 @@ class Footnotes(unittest.TestCase):
             out = read_docs(dst)[0]['text.html']
             self.assertRegex(out, r'<aside[^>]*epub:type="footnote"[^>]*><p><a href="text.html#fnref1">1</a>')
 
+    FB2_LINK = '<p class="p">Words before<a class="note" type="note" href="notes.html#n1">%s</a> and after.</p>'
+
+    def test_one_way_link_typed_as_an_fb2_note_is_a_note(self):
+        from lxml import etree
+        for ref, note in (
+                ('1', '<p class="p" id="n1">1. The note.</p>'),
+                ('[1]', '<p class="p" id="n1">1 The note.</p>'),
+                ('<sup>1</sup>', '<p class="p" id="n1">[1] The note.</p>'),
+                ('1', '<p class="p" id="n1"><sup>1</sup>The note.</p>'),
+                ('1', '<p class="p" id="n1"><b>1.</b> The note.</p>'),
+                ('1', '<p class="p"><a id="n1">1</a>. The note.</p>'),
+                ('1', '<p class="p"><a id="n1"></a>1. The note.</p>'),
+                ('1', '<div class="d" id="n1"><p class="p">1. The note.</p></div>'),
+                ('1', '<div class="d" id="n1">1. The note, see <a href="text.html#top">the start</a>.</div>'),
+                ('1', '<p class="p" id="n1">1. <a href="http://example.com/a">http://example.com/a</a></p>'),
+                ('*', '<p class="p" id="n1">* The note.</p>'),
+                ('a', '<p class="p" id="n1">a) The note.</p>'),
+                ('iv', '<p class="p" id="n1">iv. The note.</p>')):
+            with self.subTest(ref=ref, note=note):
+                docs = [('text.html', '<p id="top">Start.</p>' + self.FB2_LINK % ref),
+                        ('notes.html', '<p class="p">Ordinary text.</p>%s<p class="p">More text.</p>' % note)]
+                pairs, notes, dst = self.fix(docs)
+                self.assertEqual((pairs, notes), (1, 1))
+                out = read_docs(dst)[0]
+                self.assertRegex(out['text.html'], r'<a [^>]*epub:type="noteref"')
+                aside, = etree.fromstring(out['notes.html'].encode()).findall('.//{*}aside')
+                printed = etree.fromstring('<x>%s</x>' % note)
+                self.assertEqual(footnotes.ntext(aside), footnotes.ntext(printed))
+                opener = footnotes.opening_link(aside)
+                self.assertTrue(opener.get('href').startswith('text.html#'))
+                self.assertEqual(footnotes.marker_text(opener), re.sub(r'<[^>]+>|[][]', '', ref))
+                untyped = [(n, body.replace(' type="note"', '')) for n, body in docs]
+                self.assertEqual(self.fix(untyped)[0], 0)
+
+    def test_link_typed_as_an_fb2_note_to_something_else_is_left_alone(self):
+        for name, ref, target in (
+                ('another number', '1', '<p id="n1">2. The note.</p>'),
+                ('a longer number', '1', '<p id="n1">12. The note.</p>'),
+                ('a decimal number', '1', '<p id="n1">1.5 metres of cloth.</p>'),
+                ('no label', '1', '<p id="n1">The note.</p>'),
+                ('a word', 'a', '<p id="n1">a new edition appeared.</p>'),
+                ('a year in two elements', '1', '<p id="n1"><span>1</span>984 was cold.</p>'),
+                ('a label alone', '1', '<p id="n1">1.</p>'),
+                ('numbers only', '1', '<p id="n1">1 2 3 4</p>'),
+                ('the middle of a paragraph', '1', '<p>1. A paragraph with <span id="n1">a place</span> in it.</p>'),
+                ('a chapter with a heading', '1', '<div id="n1"><h2>1</h2><p>The chapter opens.</p></div>'),
+                ('a section with another number', '<sup>1</sup>', '<div id="n1"><h2>2</h2><p>The note.</p></div>'),
+                ('a section with a title', '<sup>1</sup>', '<div id="n1"><h2>1. Arrival</h2><p>The chapter opens.</p></div>'),
+                ('a section with a second heading', '<sup>1</sup>', '<div id="n1"><h2>1</h2><p>One.</p><h3>Arrival</h3><p>Two.</p></div>'),
+                ('a section with text before its heading', '<sup>1</sup>', '<div id="n1">Words <h2>1</h2><p>The note.</p></div>'),
+                ('a section with only a heading', '<sup>1</sup>', '<div id="n1"><h2>1</h2></div>'),
+                ('a section with only links', '<sup>1</sup>', '<div id="n1"><h2>1</h2><p><a href="text.html#top">The Arrival</a></p></div>'),
+                ('a section with only numbers', '<sup>1</sup>', '<div id="n1"><h2>1</h2><p>1945.</p></div>'),
+                ('a section with its number in a paragraph', '<sup>1</sup>', '<div id="n1"><p>1</p><p>The note.</p></div>'),
+                ('a long section', '<sup>1</sup>', '<div id="n1"><h2>1</h2><p>%s</p></div>' % ('word ' * 1300)),
+                ('a chapter with a heading, typed', '<sup>1</sup>',
+                 '<section %s epub:type="chapter" id="n1"><h2>1</h2><p>The chapter opens.</p></section>' % EP),
+                ('a titled chapter', '1', '<div id="n1"><h2>1. Arrival</h2></div>'),
+                ('a typed chapter', '1', '<section %s epub:type="chapter" id="n1"><p>1 The chapter opens.</p></section>' % EP),
+                ('main text', '1', '<div role="main" id="n1"><p>1 The chapter opens.</p></div>'),
+                ('several paragraphs', '1', '<div id="n1"><p>1. One.</p><p>Two.</p></div>'),
+                ('a paragraph inside', '1', '<div id="n1">1. One.<p>Two.</p></div>'),
+                ('a term', '1', '<dl><dt id="n1">1. A term</dt><dd>Its meaning.</dd></dl>'),
+                ('a raised word', '<sup>note</sup>', '<p id="n1">note that it rained.</p>'),
+                ('a contents entry', '1', '<p id="n1">1. <a href="text.html#top">The Arrival</a></p>'),
+                ('a linked label', '1', '<p id="n1"><a href="text.html#top">1</a>. The Arrival.</p>'),
+                ('a linked label with words', '1', '<p id="n1"><a href="text.html#top">1. The Arrival</a> opens the book.</p>'),
+                ('a bibliography entry', '1', '<p id="n1" role="doc-biblioentry">1. Smith, A Book.</p>'),
+                ('a bibliography', '1', '<section role="doc-bibliography"><p id="n1">1. Smith, A Book.</p></section>'),
+                ('a glossary', '1', '<section %s epub:type="glossary"><p id="n1">1. Term, a word.</p></section>' % EP),
+                ('a table cell', '1', '<table><tr><td id="n1">1. A cell.</td></tr></table>'),
+                ('a phrase', 'see the note', '<p id="n1">see the note below.</p>'),
+                ('a chapter opening', '1', '<section %s epub:type="chapter"><p id="n1">1 The chapter opens.</p><p>On.</p></section>' % EP),
+                ('main text opening', '1', '<div role="main"><p id="n1">1 The chapter opens.</p><p>On.</p></div>'),
+                ('a typed contents entry', '1',
+                 '<div role="doc-toc"><p>Contents</p><p id="n1">1. The Arrival, <a href="text.html#top">5</a></p></div>'),
+                ('a paragraph typed as a heading', '1', '<p id="n1" role="heading">1. The Arrival</p>'),
+                ('a paragraph typed as a title', '1', '<p id="n1" %s epub:type="title">1. The Arrival</p>' % EP),
+                ('a title in a typed wrapper', '1', '<div %s epub:type="title"><p id="n1">1. The Arrival</p></div>' % EP),
+                ('a label after an empty element', '1', '<p><span id="n1"></span>1. The note.</p>'),
+                ('a label in brackets of its own', '1', '<p id="n1">[<sup>1</sup>] The note.</p>'),
+                ('a label with an anchor inside', '1', '<p><sup><a id="n1"></a>1</sup> The note.</p>'),
+                ('an anchor around more than the label', '1', '<p><a id="n1">1. Smith,</a> A Book.</p>')):
+            with self.subTest(name):
+                self.assertEqual(self.fix([
+                    ('text.html', '<p id="top">Start.</p>' + self.FB2_LINK % ref),
+                    ('notes.html', '<p>Ordinary text.</p>%s<p>More text.</p>' % target)])[0], 0)
+        note = '<p>Ordinary text.</p><p id="n1">1. The Arrival.</p>'
+        for name, link in (
+                ('a contents page', '<p><a type="note" href="notes.html#n1">1</a></p>'),
+                ('navigation', '<nav><p>Go to <a type="note" href="notes.html#n1">1</a></p></nav>'),
+                ('a heading', '<h2>Title <a type="note" href="notes.html#n1">1</a></h2>'),
+                ('a citation', '<p>Words <a type="note" role="doc-biblioref" href="notes.html#n1">1</a> here.</p>'),
+                ('another type', '<p>Words <a type="cite" href="notes.html#n1">1</a> here.</p>'),
+                ('a note', '<aside %s epub:type="footnote"><p>Words <a type="note" href="notes.html#n1">1</a> here.</p></aside>' % EP)):
+            with self.subTest(name):
+                self.assertEqual(self.fix([('text.html', link), ('notes.html', note)])[0], 0)
+        self.assertEqual(self.fix([('notes.html', note), ('text.html', self.FB2_LINK % '1')])[0], 0)
+
+    def test_link_typed_as_an_fb2_note_to_a_chapter_in_the_contents_is_left_alone(self):
+        text = ('text.html', self.FB2_LINK % '1')
+        opening = '<p id="n1">1 The chapter opens.</p><p>It goes on.</p>'
+        for body, dest in (('<p>Ordinary text.</p>' + opening, 'notes.html#n1'), (opening, 'notes.html'),
+                           ('<p>Ordinary text.</p><div id="c">%s</div>' % opening, 'notes.html#c'),
+                           ('<p>Ordinary text.</p><a id="c"></a>' + opening, 'notes.html#c'),
+                           ('<p>Ordinary text.</p>' + opening.replace('1 The', '<a id="c"></a>1 The'), 'notes.html#c')):
+            for title in ('Chapter One', '1'):
+                with self.subTest(dest=dest, title=title):
+                    self.assertEqual(self.fix([text, ('notes.html', body)],
+                                              [('Start', 'text.html'), (title, dest)])[0], 0)
+        self.assertEqual(self.fix([text, ('notes.html', '<section %s epub:type="chapter"><p>Text.</p><p id="n1">1. A note after '
+                                                        'the text.</p></section>' % EP)])[0], 1)
+        two = [('text.html', self.FB2_LINK % '1' + self.FB2_LINK.replace('#n1', '#n2') % '2'),
+               ('notes.html', '<p id="n1">1. One.</p><p id="n2">2. Two.</p>')]
+        self.assertEqual(self.fix(two, [('Start', 'text.html'), ('Notes', 'notes.html')])[:2], (2, 2))
+
+    FB2_SECTION = '<div class="c4"><div class="section" id="n%d"><h1 class="c1">%d</h1>%s</div></div>'
+
+    def fb2_sections(self, texts, per_file=False):
+        """Notes as sections with their number in a heading, all in one file or each in its own."""
+        notes = [self.FB2_SECTION % (k, k, text) for k, text in enumerate(texts, 1)]
+        files = [('notes%d.html' % k, note) for k, note in enumerate(notes, 1)] if per_file else [('notes.html', ''.join(notes))]
+        return [('text.html', '<h3>Title<a class="note" type="note" id="b1" href="%s#n1"><sup>1</sup></a></h3>' % files[0][0] + ''.join(
+            '<p>Words<a class="note" type="note" id="b%d" href="%s#n%d"><sup>%d</sup></a> and after.</p>' % (
+                k, files[k - 1 if per_file else 0][0], k, k) for k in range(2, len(texts) + 1)))] + files
+
+    def test_fb2_notes_with_the_number_in_a_heading_are_notes(self):
+        texts = ('<p>The first.</p>', '<p>The second.</p><p>Its other paragraph.</p>', '<blockquote><p>A verse.</p></blockquote>',
+                 '<p><a href="http://example.com/a">http://example.com/a</a></p>')
+        pairs, notes, dst = self.fix(self.fb2_sections(texts))
+        self.assertEqual((pairs, notes), (4, 4))
+        out = read_docs(dst)[0]
+        self.assertEqual(len(re.findall(r'<a [^>]*epub:type="noteref"', out['text.html'])), 4)
+        asides = re.findall(r'<aside [^>]*>.*?</aside>', out['notes.html'], re.S)
+        self.assertEqual(len(asides), 4)
+        for k, (aside, text) in enumerate(zip(asides, texts), 1):
+            self.assertIn('id="n%d"' % k, aside)
+            self.assertNotIn('<h1', aside)
+            self.assertRegex(aside, r'<a href="text.html#b%d">%d</a>\. ' % (k, k))
+            self.assertEqual(re.sub(r'<[^>]+>', '', aside), '%d. ' % k + re.sub(r'<[^>]+>', '', text))
+        for ref, want in (('[1]', 1), ('1', 0)):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.fix([('text.html', self.FB2_LINK % ref), ('notes.html', self.FB2_SECTION % (1, 1, texts[0]))])[0], want)
+        untyped = [(n, body.replace(' type="note"', '')) for n, body in self.fb2_sections(texts)]
+        self.assertEqual(self.fix(untyped)[0], 0)
+
+    def test_first_fb2_note_is_kept_when_the_contents_lists_the_notes(self):
+        texts = ['<p>Note text %d.</p>' % k for k in (1, 2, 3)]
+        for per_file in (False, True):
+            first = 'notes1.html' if per_file else 'notes.html'
+            for dest in (first, first + '#n1', first + '#c'):
+                for one, two in (('3', '3'), ('2', '3'), ('2', '2')):
+                    with self.subTest(per_file=per_file, dest=dest, versions=(one, two)):
+                        docs = [(n, body.replace('<div class="c4">', '<div class="c4" id="c">', 1)) for n, body in
+                                self.fb2_sections(texts, per_file)]
+                        src, dst, again = (self.path(x + '.epub') for x in 'abc')
+                        for old in (src, dst, again):
+                            if os.path.exists(old):
+                                os.remove(old)
+                        make_epub(src, docs, [('Start', 'text.html'), ('Notes', dest)])
+                        self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None, epub_version=one), (3, 3))
+                        self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version=two),
+                                         (3, 3) if one != two else (0, 0))
+
+    def test_every_citation_of_fb2_notes_in_the_contents_is_kept(self):
+        each = [('Notes', 'notes.html')] + [(str(k), 'notes.html#n%d' % k) for k in (1, 2, 3)]
+        for name, label, toc, more, back in (
+                ('each note in the contents', '[%d]', each, '', False),
+                ('each note in the contents, one cited by a plain number too', '<sup>%d</sup>', each,
+                 '<p>Again<a type="note" href="notes.html#n3">3</a> here.</p>', False),
+                ('the first note in the contents, cited twice', '[%d]', [('Notes', 'notes.html#n1')],
+                 '<p>Again<a type="note" href="notes.html#n1">[1]</a> here.</p>', False),
+                ('the first note in the contents, opening a paragraph too', '[%d]', [('Notes', 'notes.html#n1')],
+                 '<p><a type="note" href="notes.html#n1">[1]</a> Words.</p>', False),
+                ('a note cited in a heading too', '<sup>%d</sup>', [('Notes', 'notes.html')],
+                 '<h3>Again<a type="note" href="notes.html#n2"><sup>2</sup></a></h3>', False),
+                ('links back at the end', '<sup>%d</sup>', [('Notes', 'notes.html#n1')], '', True)):
+            docs = [('text.html', ''.join('<p>Words<a type="note" id="b%d" href="notes.html#n%d">%s</a> here.</p>' % (
+                        k, k, label % k) for k in (1, 2, 3)) + more),
+                    ('notes.html', ''.join(self.FB2_SECTION % (k, k, '<p>Note text.</p>' + (
+                        '<p><a href="text.html#b%d">back</a></p>' % k if back else '')) for k in (1, 2, 3)))]
+            for versions in ('33',) if 'opening' in name else ('33', '23'):
+                with self.subTest(name, versions=versions):
+                    books = [self.path('%s-%s-%d.epub' % (name.replace(' ', '-'), versions, k)) for k in range(3)]
+                    make_epub(books[0], docs, [('Start', 'text.html')] + toc)
+                    cited = [footnotes.fix_file(src, dst, log=lambda m: None, epub_version=version)[0]
+                             for src, dst, version in zip(books, books[1:], versions)]
+                    count = 4 if more else 3
+                    self.assertEqual(cited, [count, 0] if versions == '33' else [count, count])
+                    out = read_docs(books[1 if versions == '33' else 2])[0]
+                    self.assertEqual(out['notes.html'].count('<aside'), 3)
+                    self.assertEqual(out['text.html'].count('epub:type="noteref"'), count)
+
+    def test_fb2_notes_in_files_the_contents_lists_by_number_are_kept(self):
+        for label, more in (('[%d]', ''), ('<sup>%d</sup>', '<p>Again<a type="note" href="notes2.html#n2">2</a> here.</p>'),
+                            ('[%d]', '<h3>Again<a type="note" href="notes2.html#n2">[2]</a></h3>')):
+            with self.subTest(label=label, more=more):
+                docs = [('text.html', ''.join('<p>Words<a type="note" href="notes%d.html#n%d">%s</a> here.</p>' % (k, k, label % k)
+                                              for k in (1, 2)) + more)] + [
+                    ('notes%d.html' % k, self.FB2_SECTION % (k, k, '<p>Note text.</p>')) for k in (1, 2)]
+                self.assertEqual(self.fix(docs, [('Start', 'text.html'), ('1', 'notes1.html'), ('2', 'notes2.html')])[:2],
+                                 (3 if more else 2, 2))
+
+    def run_versions(self, docs, toc, versions):
+        """Results of converting a book, and then each result, to the given EPUB versions, and the last book's files."""
+        self.calls = getattr(self, 'calls', 0) + 1
+        src, results = self.path('run-%d-0.epub' % self.calls), []
+        make_epub(src, docs, toc)
+        for k, version in enumerate(versions, 1):
+            dst = self.path('run-%d-%d.epub' % (self.calls, k))
+            results.append(footnotes.fix_file(src, dst, log=lambda m: None, epub_version=version)[:2])
+            src = dst if results[-1][0] else src
+        return results, read_docs(src)[0]
+
+    def test_row_of_fb2_notes_in_the_contents_is_marked_in_one_run(self):
+        for label, note in (('%d', '<p id="n%d">%d. The note.</p>'),
+                            ('<sup>%d</sup>', '<div id="n%d"><h2>%d</h2><p>The note.</p></div>')):
+            docs = [('text.html', ''.join('<p>Words<a type="note" href="notes.html#n%d">%s</a> here.</p>' % (k, label % k)
+                                          for k in range(1, 7))),
+                    ('notes.html', '<h1>Notes</h1>' + ''.join(note % (k, k) for k in range(1, 7)))]
+            toc = [('Start', 'text.html')] + [('Entry %d' % k, 'notes.html#n%d' % k) for k in range(1, 5)]
+            for versions in ('33', '23'):
+                with self.subTest(label=label, versions=versions):
+                    self.assertEqual(self.run_versions(docs, toc, versions)[0], [(6, 6), (0, 0) if versions == '33' else (6, 6)])
+
+    def test_fb2_note_cited_in_a_heading_first_links_back_to_the_text(self):
+        for note in (self.FB2_SECTION % (1, 1, '<p>The note.</p>'), '<p id="n1">1. The note.</p>'):
+            with self.subTest(note=note):
+                docs = [('text.html', '<h2>Title <a type="note" href="notes.html#n1">[1]</a></h2>'
+                                      '<p>Words<a type="note" href="notes.html#n1">[1]</a> here.</p>'),
+                        ('notes.html', '<h1>Notes</h1>' + note)]
+                self.assertEqual(self.run_versions(docs, None, '23')[0], [(2, 1), (2, 1)])
+
+    def test_paragraph_around_a_reference_its_note_returns_to_is_not_an_fb2_note(self):
+        text = '<p>Words<a type="note" href="notes.html#n1"><sup>1</sup></a> here.</p>' \
+               '<p>Words<a type="note" id="r2" href="notes.html#n2"><sup>2</sup></a> here.</p>'
+        see = 'One, see<a type="note" id="r9" href="notes.html#n2"><sup>2</sup></a> there.'
+        for first in ('<p id="n1">1. %s</p>' % see, '<div id="n1"><h1>1</h1><p>%s</p></div>' % see):
+            docs = [('text.html', text), ('notes.html', first + '<p id="n2">2. Two. <a href="notes.html#r9">back</a></p>')]
+            for versions, want in (('33', [(2, 1), (0, 0)]), ('23', [(2, 1), (2, 1)])):
+                with self.subTest(first=first, versions=versions):
+                    results, out = self.run_versions(docs, None, versions)
+                    self.assertEqual(results, want)
+                    self.assertNotIn('2. 2.', re.sub(r'<[^>]+>', '', out['notes.html']))
+
+    def test_fb2_note_that_cites_a_one_way_typed_note_is_a_note(self):
+        typed = '<a %s epub:type="noteref" href="notes.html#n2">2</a>' % EP
+        docs = [('text.html', self.FB2_LINK % '1' + '<p>Words %s here.</p>' % typed),
+                ('notes.html', '<p id="n1">1. One, see %s.</p><aside id="n2" %s epub:type="footnote">2. Two.</aside>' % (typed, EP))]
+        self.assertEqual(self.run_versions(docs, None, '33')[1]['notes.html'].count('<aside'), 2)
+
+    def test_fb2_note_cited_first_in_a_further_paragraph_of_another_note(self):
+        def chapter(k, text, more):
+            return ('ch%d.html' % k, text + '<h2>Notes</h2><div class="footnote"><p id="n%d">%d. Note %d.</p><p>More%s.</p></div>' % (k, k, k, more))
+        for label in ('<sup>%d</sup>', '[%d]'):
+            link = lambda k: '<a type="note" href="ch%d.html#n%d">%s</a>' % (k, k, label % k)
+            prose = '<p>Words%s here.</p>'
+            for text in (prose % link(2), '<h2>Title %s</h2>' % link(2), '<p>%s Words.</p>' % link(2)):
+                docs = [chapter(1, prose % link(1), ', see %s' % link(2)), chapter(2, text, '')]
+                for versions in ('33', '233'):
+                    with self.subTest(label=label, text=text, versions=versions):
+                        results, out = self.run_versions(docs, None, versions)
+                        asides = [re.sub(r'<[^>]+>', '', x) for name in ('ch1.html', 'ch2.html')
+                                  for x in re.findall(r'<aside .*?</aside>', out[name], re.S)]
+                        self.assertEqual(len(asides), 2)
+                        self.assertEqual(asides[1], '2. Note 2.More.')
+                        if versions == '33' or '<sup>' in label or text.startswith('<p>Words'):
+                            self.assertEqual(results[-1], (0, 0))
+                            self.assertEqual(asides[0], '1. Note 1.More, see %s.' % re.sub(r'<[^>]+>', '', label % 2))
+
+    def test_contents_entries_that_repeat_the_number_of_fb2_notes(self):
+        for heading, entry, dest, want in (
+                ('%d.', '%d.', 'n', 3), ('(%d)', '(%d)', 'n', 3), ('[%d]', '[%d]', 'n', 3), ('%d', '%d', 'h', 3),
+                ('<a id="a%d"></a>%d', '%d', 'a', 3), ('<span id="a%d">%d</span>', '%d', 'a', 3),
+                ('<a id="a%d"></a>%d', 'Chapter %d', 'a', 0), ('%d', 'Chapter %d', 'n', 0), ('%d', 'Chapter %d', 'h', 0)):
+            with self.subTest(heading=heading, entry=entry, dest=dest):
+                docs = [('text.html', ''.join('<p>Words<a type="note" href="notes.html#n%d"><sup>%d</sup></a> here.</p>' % (k, k)
+                                              for k in (1, 2, 3))),
+                        ('notes.html', ''.join('<div id="n%d"><h2 id="h%d">%s</h2><p>The note.</p></div>' % (k, k, heading % ((k,) * heading.count('%d')))
+                                               for k in (1, 2, 3)))]
+                toc = [('Start', 'text.html')] + [(entry % k, 'notes.html#%s%d' % (dest, k)) for k in (1, 2, 3)]
+                self.assertEqual(self.run_versions(docs, toc, '33')[0], [(want, want), (0, 0)])
+
+    def test_fb2_note_with_its_id_at_the_heading_stays_whole(self):
+        text = ''.join('<p>Words<a type="note" id="b%d" href="notes.html#n%d"><sup>%d</sup></a> here.</p>' % (k, k, k) for k in (1, 2))
+        for section in ('<div><h4 id="n%d">%d</h4>', '<div><h4><a id="n%d"></a>%d</h4>', '<div class="s"><h4><a id="n%d">%d</a></h4>',
+                        '<div id="s%d"><h4 id="n%d">%d</h4>', '<div><a id="n%d"></a><h4 id="h%d">%d</h4>',
+                        '<div><h4 id="h%d"><a id="n%d"></a>%d</h4>', '<div id="n%d"><h4 id="h%d">%d</h4>'):
+            notes = ''.join(section % ((k,) * section.count('%d')) + '<p>First.</p><p>Second.</p>%s</div>' for k in (1, 2))
+            for back in ('', '<p><a href="text.html#b%d">back</a></p>'):
+                docs = [('text.html', text), ('notes.html', notes % ((back % 1, back % 2) if back else ('', '')))]
+                for toc in ([('Notes', 'notes.html')], [(str(k), 'notes.html#%s%d' % ('h' if 'h%d' in section else 'n', k)) for k in (1, 2)]):
+                    for versions, want in (('33', [(2, 2), (0, 0)]), ('233', [(2, 2), (2, 2), (0, 0)])):
+                        with self.subTest(section=section, back=back, toc=toc, versions=versions):
+                            results, out = self.run_versions(docs, [('Start', 'text.html')] + toc, versions)
+                            self.assertEqual(results, want)
+                            asides = re.findall(r'<aside .*?</aside>', out['notes.html'], re.S)
+                            self.assertEqual([re.sub(r'<[^>]+>', '', x) for x in asides], ['1. First.Second.', '2. First.Second.'])
+
+    def test_fb2_note_cited_first_in_another_note_links_back_to_the_text(self):
+        def chapter(k, note):
+            return ('ch%d.html' % k, '<p>Words<a type="note" href="ch%d.html#n%d"><sup>%d</sup></a> here.</p><h2>Notes</h2>'
+                                     '%s</div>' % (k, k, k, note))
+        see = 'see<a type="note" href="ch2.html#n2"><sup>2</sup></a> there.'
+        for start, one, two in itertools.product(
+                ('<div class="note" id="n1">', '<div id="n1">'),
+                ('<p>1. First, %s</p>' % see, '<h3>1</h3><p>First, %s</p>' % see), ('<p>2. Second.</p>', '<h3>2</h3><p>Second.</p>')):
+            for versions, want in (('33', [(3, 2), (0, 0)]), ('233', [(3, 2), (3, 2), (0, 0)])):
+                with self.subTest(one=start + one, two=two, versions=versions):
+                    results, out = self.run_versions([chapter(1, start + one), chapter(2, '<div class="note" id="n2">' + two)], None, versions)
+                    self.assertEqual(results, want)
+                    self.assertRegex(out['ch2.html'], r'<a href="(ch2.html)?#[^"]*">2\.?</a>')
+
+    def test_two_way_fb2_note_whose_number_the_contents_titles_is_marked_in_one_run(self):
+        text = ''.join('<p>Words<a type="note" %shref="notes.html#n%d"><sup>%d</sup></a> here.</p>' % x
+                       for x in (('', 1, 1), ('id="r1" ', 1, 1), ('id="r2" ', 2, 2)))
+        for section, dest in (('<div><h2 id="n%d">%d</h2>', 'n1'), ('<div id="n%d"><h2 id="h%d">%d</h2>', 'h1')):
+            notes = ''.join((section % ((k,) * section.count('%d'))) + '<p>The note.</p><p><a href="text.html#r%d">back</a></p></div>' % k
+                            for k in (1, 2))
+            for title, more, want in (('Notes', '</div>', (3, 2)), ('Chapter One', '</div><p>The chapter goes on.</p>', (1, 1)),
+                                      ('Chapter One', '<h3>Arrival</h3><p>The chapter goes on.</p></div>', (1, 1))):
+                with self.subTest(section=section, more=more):
+                    docs = [('text.html', text), ('notes.html', notes.replace('</div>', more, 1))]
+                    self.assertEqual(self.run_versions(docs, [('Start', 'text.html'), (title, 'notes.html#' + dest)], '33')[0],
+                                     [want, (0, 0)])
+
+    def test_chapter_in_the_contents_linked_as_an_fb2_note_is_left_alone(self):
+        link = '<p>Words<a type="note" href="%s"><sup>%d</sup></a> and after.</p>'
+        chapter = '<div id="n%d"><h2>%d</h2><p>The chapter opens.</p></div>'
+        for name, docs, toc, want in (
+                ('a chapter', [('text.html', link % ('ch.html#n1', 1)), ('ch.html', chapter % (1, 1))], ['ch.html'], 0),
+                ('a chapter after which the text goes on', [
+                    ('text.html', link % ('ch.html#n1', 1)), ('ch.html', chapter % (1, 1) + '<p>More.</p>')], ['ch.html#n1'], 0),
+                ('a chapter followed by an image', [
+                    ('text.html', link % ('ch.html#n1', 1) + link % ('ch.html#n2', 2)),
+                    ('ch.html', chapter % (1, 1) + '<img src="a.png" alt=""/>' + chapter % (2, 2))], ['ch.html#n1'], 1),
+                ('two chapters', [('text.html', link % ('ch1.html#n1', 1) + link % ('ch2.html#n2', 2)),
+                                  ('ch1.html', chapter % (1, 1)), ('ch2.html', chapter % (2, 2))], ['ch1.html', 'ch2.html'], 0),
+                ('a chapter with notes at its end', [
+                    ('text.html', link % ('ch.html#n1', 1) + link % ('ch.html#n2', 2)),
+                    ('ch.html', chapter % (1, 1) + '<p>More.</p>' + self.FB2_SECTION % (2, 2, '<p>A note.</p>'))], ['ch.html#n1'], 1),
+                *(('a chapter with a note after ' + more, [
+                    ('text.html', link % ('ch.html#n1', 1) + link % ('ch.html#n2', 2)),
+                    ('ch.html', chapter % (1, 1) + more % (self.FB2_SECTION % (2, 2, '<p>A note.</p>')))], ['ch.html#n1'], 1)
+                  for more in ('More. %s', '<br/>More. %s', '<div>More. %s</div>')),
+                ('a chapter followed by its own footnote', [
+                    ('text.html', link % ('ch.html#n1', 1)),
+                    ('ch.html', chapter.replace('opens.', 'opens<a id="r" href="#f"><sup>1</sup></a>.') % (1, 1) +
+                     '<p id="f"><a href="#r">1</a> A footnote.</p>')], ['ch.html#n1'], 1),
+                ('a chapter followed by a footnote of another file', [
+                    ('text.html', link % ('ch.html#n1', 1) + '<p>More<a id="r" href="ch.html#f"><sup>1</sup></a> words.</p>'),
+                    ('ch.html', chapter % (1, 1) + '<p id="f"><a href="text.html#r">1</a> A footnote.</p>')], ['ch.html#n1'], 1),
+                ('a chapter before a chapter that opens with a link to a contents page', [
+                    ('toc.html', '<p>Chapter <a id="c2" href="ch2.html#t2">2</a></p>'),
+                    ('text.html', link % ('ch1.html#n1', 1) + link % ('ch2.html#n3', 3)), ('ch1.html', chapter % (1, 1)),
+                    ('ch2.html', '<p id="t2"><a href="toc.html#c2">2</a> It began.</p>' + self.FB2_SECTION % (3, 3, '<p>A note.</p>'))],
+                 ['ch1.html', 'ch2.html'], 1),
+                ('a typed chapter followed by a note', [
+                    ('text.html', link % ('ch.html#n1', 1) + link % ('ch.html#n2', 2)),
+                    ('ch.html', chapter.replace('<div', '<div %s epub:type="chapter"' % EP) % (1, 1) + chapter % (2, 2))], [], 1)):
+            with self.subTest(name):
+                pairs, _, _ = self.fix(docs, [('Start', 'text.html')] + [('Part %d' % k, d) for k, d in enumerate(toc)])
+                self.assertEqual(pairs, want)
+
+    def test_link_typed_as_an_fb2_note_does_not_turn_main_text_linked_both_ways_into_a_note(self):
+        for text, other in (
+                ('<p>Words <a type="note" id="r" href="notes.html#b">1</a> here.</p>',
+                 '<p>Long main text <a id="b" href="text.html#r">1</a> goes on.</p>'),
+                ('<p><sup><a type="note" id="r" href="notes.html#b">1</a></sup> Words.</p>',
+                 '<p><sup><a type="note" id="b" href="text.html#r">1</a></sup> Long main text.</p>')):
+            with self.subTest(other):
+                self.assertEqual(self.fix([('text.html', text), ('notes.html', other)])[0], 0)
+
+    def test_link_typed_as_an_fb2_note_keeps_the_notes_other_links_find(self):
+        for text, note, want in (
+                ('<p>One<a id="r1" href="notes.html#b1">1</a> and.</p><p>Again<a type="note" href="notes.html#n1">1</a> and.</p>',
+                 '<p id="n1">1. The note. <a id="b1" href="text.html#r1">back</a></p>', 2),
+                ('<p>One<a id="r1" href="notes.html#n1">1</a> and <a type="note" href="notes.html#x">1</a> again.</p>',
+                 '<p id="n1"><a id="x"></a>1. The note. <a href="text.html#r1">back</a></p>', 1)):
+            with self.subTest(note=note):
+                self.assertEqual(self.fix([('text.html', text), ('notes.html', note)])[:2], (want, 1))
+
+    def test_several_links_to_one_fb2_note_are_marked_in_one_run(self):
+        note = '<p id="n1">1. The note.</p>'
+        for again in ('<p><a type="note" href="notes.html#n1">1</a> Words.</p>', '<p>[<a href="notes.html#n1">1</a>] Words.</p>',
+                      '<p>Words <a href="notes.html#n1">1</a> again.</p>'):
+            with self.subTest(again=again):
+                self.assertEqual(self.fix([('text.html', self.FB2_LINK % '1' + again), ('notes.html', note)])[:2], (2, 1))
+        make_epub(self.path('twice.epub'), [('text.html', self.FB2_LINK % '1' * 2), ('notes.html', note)])
+        with tempfile.TemporaryDirectory() as tdir:
+            self.assertEqual(footnotes.survey(footnotes.open_book(self.path('twice.epub'), tdir), '3')['pairs'], 2)
+        inner = note.replace('note.', 'note, see <a type="note" href="#n2">2</a>.') + '<p id="n2">2. Another.</p>'
+        self.assertEqual(self.fix([('text.html', self.FB2_LINK % '1'), ('notes.html', inner)])[:2], (1, 1))
+        far = '<p>%s</p>' % ('word ' * 1300)
+        docs = [('text.html', self.FB2_LINK % '1' + far + self.FB2_LINK.replace('#n1', '#x') % '1'),
+                ('notes.html', '<div id="n1"><p id="x">1. The note.</p></div>')]
+        self.assertEqual(self.fix(docs)[:2], (1, 1))
+
+    def test_fb2_note_leaves_an_unmarked_chapter_link_to_its_file_alone(self):
+        docs = [('toc.html', '<p>Chapter <a id="c1" href="ch1.html#t1">1</a></p><p>Chapter <a id="c2" href="ch2.html#t2">2</a></p>'),
+                ('ch1.html', '<p id="t1"><a href="toc.html#c1">1</a> It began.</p><p>Words <a type="note" href="ch2.html#n1">1</a> here.</p>'),
+                ('ch2.html', '<p id="t2"><a href="toc.html#c2">2</a> The storm came.</p><h2>Notes</h2><p id="n1">1. The note.</p>')]
+        toc = [('Contents', 'toc.html'), ('One', 'ch1.html'), ('Two', 'ch2.html')]
+        cases = (('a reference', '', '', 1), ('a reference with an id', 'id="r9" ', '', 1),
+                 ('an unmarked citation too', '', '<p>Again <a href="ch2.html#n1">1</a> here.</p>', 2))
+        for case, ref_id, more, cited in cases:
+            for first, second in (('3', '3'), ('2', '2')) + ((('2', '3'),) if not ref_id else ()):
+                with self.subTest(case, first=first, second=second):
+                    src, dst, again = (self.path('%s-%s%s-%s.epub' % (case.replace(' ', '-'), first, second, x)) for x in 'abc')
+                    make_epub(src, [(n, d.replace('type="note"', ref_id + 'type="note"') + (more if n == 'ch1.html' else ''))
+                                    for n, d in docs], toc)
+                    self.assertEqual(footnotes.fix_file(src, dst, log=lambda m: None, epub_version=first), (cited, 1))
+                    self.assertEqual(footnotes.fix_file(dst, again, log=lambda m: None, epub_version=second),
+                                     (cited, 1) if first != second else (0, 0))
+                    self.assertIn('<p id="t2">', read_docs(again if first != second else dst)[0]['ch2.html'])
+
+    def test_fb2_note_in_the_contents_leaves_an_unmarked_chapter_link_to_its_file_alone(self):
+        docs = [('toc.html', '<p>Chapter <a id="c1" href="ch1.html#t1">1</a></p>'),
+                ('text.html', '<p>Words <a type="note" id="r1" href="ch1.html#n1">1</a> here.</p>'),
+                ('ch1.html', '<p id="t1"><a href="toc.html#c1">1</a> It began.</p><h2>Notes</h2>'
+                             '<p id="n1"><a href="text.html#r1">1</a>. The note.</p>')]
+        self.assertEqual(self.fix(docs, [('Contents', 'toc.html'), ('One', 'ch1.html'), ('Note', 'ch1.html#n1')])[0], 0)
+
+    def test_two_way_notes_with_one_link_typed_as_an_fb2_note_are_both_kept(self):
+        for name, ref in (('ids like the ones the plugin adds', 'id="fnref-2"'),
+                          ('a typed reference', 'id="r2" %s epub:type="noteref"' % EP)):
+            with self.subTest(name):
+                text = '<p>Words <a id="fnref-1" href="notes.html#n1">1</a> and <a type="note" %s href="notes.html#n2">2</a> here.</p>' % ref
+                back = 'fnref-2' if 'fnref' in ref else 'r2'
+                notes = '<p id="n1"><a href="text.html#fnref-1">1</a>. One.</p><p id="n2"><a href="text.html#%s">2</a>. Two.</p>' % back
+                self.assertEqual(self.fix([('text.html', text), ('notes.html', notes)],
+                                          [('Start', 'text.html'), ('Notes', 'notes.html')])[:2], (2, 2))
+
+    def test_fb2_note_reshaped_in_epub2_is_marked_in_epub3(self):
+        src, two, three = (self.path(x + '.epub') for x in 'abc')
+        make_epub(src, [('text.html', '<p><sup><a type="note" href="notes.html#n1">1</a></sup> Words.</p>'),
+                        ('notes.html', '<h1>Notes</h1><p><a id="n1">1</a>. The note.</p>')])
+        self.assertEqual(footnotes.fix_file(src, two, log=lambda m: None, epub_version='2'), (1, 1))
+        self.assertEqual(footnotes.fix_file(two, three, log=lambda m: None, epub_version='3'), (1, 1))
+
+    def test_fb2_notes_with_links_between_them_are_done_in_one_run(self):
+        one, two = self.FB2_LINK % '1', self.FB2_LINK.replace('#n1', '#n2') % '2'
+        def cite(k):
+            return '<a type="note" href="#n%d">%d</a>' % (k, k)
+        for name, text, notes, want, toc in (
+                ('notes in a styled div', one + two, '<div class="note" id="n1"><p>1. First, see %s.</p></div>'
+                                                     '<div class="note" id="n2"><p>2. Second.</p></div>' % cite(2), (3, 2), None),
+                ('plain notes', one + two, '<p id="n1">1. First, see %s.</p><p id="n2">2. Second.</p>' % cite(2), (2, 2), None),
+                ('a chain', one, '<p id="n1">1. First, see %s.</p><p id="n2">2. Second, see %s.</p><p id="n3">3. Third.</p>'
+                 % (cite(2), cite(3)), (2, 2), None),
+                ('a circle', one, '<p id="n1">1. First, see %s.</p><p id="n2">2. Second, see %s.</p>' % (cite(2), cite(1)), (2, 1), None),
+                ('a two-way note first', one.replace('<a ', '<a id="r1" ') + two,
+                 '<p id="n1">1. First. <a href="text.html#r1">back</a></p><p id="n2">2. Second.</p>', (2, 2),
+                 [('Start', 'text.html'), ('Notes', 'notes.html')]),
+                ('a paragraph opening with the reference', '<p><a type="note" href="notes.html#n1">1</a> Words.</p>' + one,
+                 '<p id="n1">1. First, see %s.</p><p id="n2">2. Second.</p>' % cite(2), (2, 1), None),
+                ('a first note cited once, the second at the start of a paragraph',
+                 one + '<p><a type="note" href="notes.html#n2">2</a> Words.</p>',
+                 '<p id="n1">1. First, see %s.</p><p id="n2">2. Second.</p>' % cite(2), (1, 1),
+                 [('Start', 'text.html'), ('Notes', 'notes.html')]),
+                ('a two-way note in a styled div', one.replace('<a ', '<a id="r1" ').replace(' type="note"', '') + two,
+                 '<div class="footnote" id="n1"><p>1. First. <a href="text.html#r1">back</a></p></div>'
+                 '<p id="n2">2. Second, see %s.</p>' % cite(1), (3, 2), None),
+                ('a styled div cited from a two-way note', one.replace('<a ', '<a id="r1" ').replace(' type="note"', '') + two,
+                 '<p id="n1">1. First, see %s. <a href="text.html#r1">back</a></p><div class="note" id="n2"><p>2. Second.</p></div>'
+                 % cite(2), (3, 2), None),
+                ('a two-way note first, a reference in a heading',
+                 one.replace('<a ', '<a id="r1" ') + '<h2>Title <sup><a type="note" href="notes.html#n2">2</a></sup></h2>',
+                 '<p id="n1">1. First. <a href="text.html#r1">back</a></p><p id="n2">2. Second.</p>', (2, 2),
+                 [('Start', 'text.html'), ('Notes', 'notes.html')]),
+                ('a superscript opening its paragraph', '<p><sup><a type="note" href="notes.html#n1">1</a></sup> Words.</p>' + two,
+                 '<h1>Notes</h1><p><a id="n1">1</a>. First, see %s.</p><p id="n2">2. Second.</p>' % cite(2), (2, 2), None)):
+            for version in ('3', '2'):
+                with self.subTest(name, version=version):
+                    src, dst, again = (self.path('%s-%s-%s.epub' % (name.replace(' ', '-'), version, x)) for x in 'abc')
+                    make_epub(src, [('text.html', text), ('notes.html', notes)], toc)
+                    quiet = {'log': lambda m: None, 'epub_version': version}
+                    self.assertEqual(footnotes.fix_file(src, dst, **quiet), want)
+                    self.assertEqual(footnotes.fix_file(dst, again, **quiet), (0, 0))
+
     def test_contents_built_from_plain_marker_links_does_not_hide_the_notes(self):
         # calibre builds a contents from the links of a short HTML document: "[1]" entries point at the notes
         pairs, notes, _ = self.fix([

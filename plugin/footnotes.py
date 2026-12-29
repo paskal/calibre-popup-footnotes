@@ -11,10 +11,13 @@ output preference or command-line override selects version 3. Recognised notes:
 - Calibre's own FB2 conversion output: a one-way link whose title attribute
   holds the note text, the note being a heading plus paragraphs;
 - one-way links where the book types both the reference and the note
-  (epub:type or DPUB-ARIA roles), as in pandoc's EPUB 3 output.
+  (epub:type or DPUB-ARIA roles), as in pandoc's EPUB 3 output;
+- one-way links marked type="note", as in FB2, to a paragraph that opens with the
+  link's label or to a section whose heading is that label.
 
 A book with nothing left to mark is not touched at all.
 """
+import copy
 import itertools
 import re
 import unicodedata
@@ -103,6 +106,10 @@ ECHOED = set()
 # references whose note counts only by the newer rules (a label the note repeats, a plain reference in a heading to
 # a note only its wrapper names): such a note keeps every link, see tidy_note. Set by find_pairs
 NEWLY = set()
+# accepted references that stand inside another note, set by find_pairs
+NESTED = set()
+# accepted references in the further paragraphs of a note, which its <aside> will take in, set by grouped_notes
+GROUPED = set()
 # what a book may type a link or its destination as that is not a note
 OTHER_LINKS = {'biblioref', 'glossref', 'doc-biblioref', 'doc-glossref', 'index-locator', 'index-xref-preferred',
                'index-xref-related', 'doc-pagebreak', 'pagebreak'}
@@ -750,9 +757,12 @@ def whole_file_targets(container, roots, bodies, ids, toc):
     return out
 
 
+def note_class(block):
+    return any(re.fullmatch(r'(?:note|footnote|endnote)(?:\d+|para)?', c) for c in (block.get('class') or '').lower().split())
+
+
 def styled_note(block):
-    return local(block) in {'p', 'aside'} and any(
-        re.fullmatch(r'(?:note|footnote|endnote)(?:\d+|para)?', c) for c in (block.get('class') or '').lower().split())
+    return local(block) in {'p', 'aside'} and note_class(block)
 
 
 def publisher_reference(a):
@@ -768,6 +778,109 @@ def publisher_reference(a):
 
 def nested_note_target(a, block):
     return styled_note(block) or (publisher_reference(a) and (a in WHOLE_FILE or is_note(block)))
+
+
+def note_link(a):
+    """type="note" on a link is how FB2 marks a reference to a note; some converters to EPUB keep it."""
+    return 'note' in (a.get('type') or '').split()
+
+
+def labelled_paragraph(block, number):
+    """The block is one paragraph that opens with the number as a label ("1. ", "[1] ", "<sup>1</sup>") and has
+    words of its own or a web link after it. The other links ("1. <a>The Arrival</a>" in a contents) do not count."""
+    lead = lead_block(block)
+    if local(block) not in NOTE_CONTAINERS or ntext(lead) != ntext(block) or any(
+            local(x) in NOT_PROSE - {'a'} for x in lead.iterdescendants()):
+        return False
+    label = r'[\[(]?%s[\])]?\.?' % re.escape(number)
+    token = re.match(r'\s*(\S+)\s', text_with_breaks(lead))
+    raised = []
+    printed = element_label(lead, raised) or ''
+    if not (token and re.fullmatch(label, token.group(1)) and not lone_letter(token.group(1))) and not (
+            raised and raised[0] is not None and re.fullmatch(label, printed)):
+        return False
+    if not re.search(r'[^\W\d_]', re.sub(r'^\s*' + label, '', prose_of(lead), count=1)) and not any(
+            '://' in (x.get('href') or '') for x in lead.iter('{%s}a' % XHTML_NS)):
+        return False
+    # tidy_note must be able to link the printed label: otherwise it would print the number a second time
+    if any(not x.get('href') and marker_text(x) == number and opens_note(x, block) for x in lead.iter('{%s}a' % XHTML_NS)):
+        return True
+    trial = copy.deepcopy(block)
+    insert_number_link(trial, number, '#')
+    return text_of(trial) == text_of(block)
+
+
+def number_heading(target):
+    """The heading at a link's target: the one around it, right after it when it is an empty anchor, or the first
+    thing inside it."""
+    around = next((x for x in [target, *target.iterancestors()] if local(x) in HEADINGS), None)
+    if around is not None:
+        return around
+    inside = target.itersiblings() if empty_anchor(target) else target
+    first = next((x for x in inside if isinstance(x.tag, str) and not empty_anchor(x)), None)
+    return first if first is not None and local(first) in HEADINGS else None
+
+
+def labelled_section(block, number):
+    """The block opens with a heading that holds only the number, and has words of its own or a web link after it:
+    <div id="n1"><h1>1</h1><p>The note.</p></div>, as some converters write an FB2 note."""
+    if local(block) not in NOTE_CONTAINERS or WORD.search(block.text or '') or has_title(block):
+        return False
+    label = next((x for x in block if isinstance(x.tag, str) and not empty_anchor(x)), None)
+    # (the same test tidy_note folds a heading by)
+    if label is None or local(label) not in HEADINGS or re.sub(r'[\[\]()\s.]', '', text_of(label)) != number:
+        return False
+    links = list(block.iter('{%s}a' % XHTML_NS))
+    linked = {x for a in links for x in a.iter()} | set(label.iter())
+    return any(re.search(r'[^\W\d_]', prose_of(x)) for x in block.iter() if isinstance(x.tag, str) and x not in linked) or any(
+        '://' in (a.get('href') or '') for a in links)
+
+
+def before_a_note(name, block, notes, bodies, spine):
+    """The next text after the block, there or at the start of the next file, opens one of the notes: the block is
+    the first of a list of notes when the contents points at it, not a chapter."""
+    def opens_one(el):
+        return any(x in notes and at_document_start(x, el) for x in el.iter())
+    el = block
+    while local(el) != 'body':
+        if (el.tail or '').strip():
+            return False
+        for after in el.itersiblings():
+            if isinstance(after.tag, str) and (text_of(after) or any(local(x) in CONTENT for x in after.iter())):
+                return opens_one(after)
+            if (after.tail or '').strip():
+                return False
+        el = el.getparent()
+        if el is None:
+            return False
+    following = min((n for n in bodies if n in spine and spine[n] > spine.get(name, len(spine))), key=spine.get, default=None)
+    return following is not None and bodies[following] is not None and opens_one(bodies[following])
+
+
+def opens_section(block, listed=True):
+    """The block is a heading, a contents entry or the start of a chapter, as the book types it or, with listed, as its
+    contents lists it: the block, a place in it, or a place before it with no text in between."""
+    in_contents = LISTED if listed else ()
+    def kinds(x):
+        return types_of(x) | set((x.get('role') or '').split())
+    if any(x in in_contents or kinds(x) & (HEADING_TYPES | {'heading'}) for x in block.iter() if isinstance(x.tag, str)):
+        return True
+    if main_text(block) or any({'toc', 'doc-toc'} & kinds(x) for x in block.iterancestors()):
+        return True
+    for el in [block, *block.iterancestors()]:
+        parent = el.getparent()
+        if parent is None or local(el) == 'body':
+            return False
+        for before in el.itersiblings(preceding=True):
+            if (before.tail or '').strip() or text_of(before):
+                return False
+            if any(x in in_contents for x in before.iter()):
+                return True
+        if (parent.text or '').strip():
+            return False
+        if parent in in_contents or main_text(parent) or kinds(parent) & (HEADING_TYPES | {'heading'}):
+            return True
+    return False
 
 
 def phrase_endnote(container, name, ref, tn, target):
@@ -836,6 +949,7 @@ def find_pairs(container):
     SPLIT_REFS.clear()
     ECHOED.clear()
     NEWLY.clear()
+    NESTED.clear()
     for n, root in roots.items():
         for a in root.iter('{%s}a' % XHTML_NS):
             if not a.get('href') or MARKER.match(text_of(a)):
@@ -923,25 +1037,35 @@ def find_pairs(container):
             # a title ("Poem one 1") is a contents entry
             ref_like = tgt is not None and tgt in ids and (
                 is_superscript(a) or 'noteref' in types_of(a) or
-                (tgt in toc and BRACKETED.match(re.sub(r'\s+', '', text_of(a))) and in_running_text(a) and
-                 marker_back_link(container, n, a, tgt, ids, bodies)))
+                ((tgt in toc or note_link(a)) and BRACKETED.match(re.sub(r'\s+', '', text_of(a))) and in_running_text(a) and
+                 (note_link(a) or marker_back_link(container, n, a, tgt, ids, bodies))))
+            # (a reference marked the FB2 way is no entry of a contents page, however it is styled)
+            marked = note_link(a) and in_running_text(a)
             if tgt is not None and tgt in ids and not is_superscript(a) and n not in generated_toc and \
                     not any(local(x) == 'nav' for x in a.iterancestors()):
                 # plain links: a contents page's own entries ("1 Poem one", "Poem one 1")
-                if not ref_like:
+                if not ref_like and not marked:
                     plain_texts.setdefault(tgt, set()).add(norm(text_of(a)))
                 if tgt not in starts:
                     starts[tgt] = at_document_start(ids[tgt], bodies.get(tgt[0]))
-                if starts[tgt]:
+                if starts[tgt] and not marked:
                     plain_texts.setdefault((tgt[0], None), set()).add(norm(text_of(a)))
             if ref_like and not any(local(x) == 'nav' for x in a.iterancestors()):
-                link_texts.setdefault(tgt, set()).add(norm(text_of(a)))
+                printed = {norm(text_of(a))}
+                if note_link(a):
+                    # the contents copies the heading of the note, which may write the number in another way, and
+                    # may point at that heading
+                    printed |= {x % marker_text(a) for x in ('%s', '%s.', '[%s]', '(%s)', '[%s].', '(%s).')}
+                    head = number_heading(ids[tgt])
+                    for i in (i for x in head.iter() for i in targets_of(x)) if head is not None else ():
+                        link_texts.setdefault((tgt[0], i), set()).update(printed)
+                link_texts.setdefault(tgt, set()).update(printed)
                 # a whole-file entry copies only a superscript link; "Poem one 1" on a contents page is plain
-                if tgt[0] != n and is_superscript(a):
+                if tgt[0] != n and (is_superscript(a) or note_link(a)):
                     if tgt not in starts:
                         starts[tgt] = at_document_start(ids[tgt], bodies.get(tgt[0]))
                     if starts[tgt]:
-                        link_texts.setdefault((tgt[0], None), set()).add(norm(text_of(a)))
+                        link_texts.setdefault((tgt[0], None), set()).update(printed)
             # where another note begins: targets of note-like links, not of contents or page-list entries
             if tgt is not None and tgt in ids and (looks_like_marker(a) or MARKER.match(ntext(a))) and \
                     not any(local(x) == 'nav' for x in a.iterancestors()):
@@ -977,9 +1101,12 @@ def find_pairs(container):
             if back is not None and back[0] == n and back[1] in before:
                 SPLIT_REFS[a] = {back[1]}
     chapter_like = set()
+    in_contents = set()
 
     pairs = []
     other_citations = []
+    fb2_links = []
+    opening_links = []
     for n, root in roots.items():
         for a in root.iter('{%s}a' % XHTML_NS):
             tgt = target_of(n, a)
@@ -1053,6 +1180,9 @@ def find_pairs(container):
             # a plain link that opens its paragraph ("1 Poem one", "1. The Arrival") is a contents entry; a
             # reference that opens one is a superscript, typed as a noteref, or points at a declared note
             if opens_block(a) and not (is_superscript(a) or declared or phrase or styled_forward):
+                if block is not None and not (in_heading or (target_in_toc and not note_link(a))) and in_running_text(a) and \
+                        MARKER.fullmatch(ntext(a)):
+                    opening_links.append((n, a, tgt[0], block, tgt[1]))
                 continue
             titled_block = titled_note(a, target, body)
             # Reshaping an FB2 note in EPUB 2 adds a leading back link. Its superscript reference still
@@ -1099,26 +1229,43 @@ def find_pairs(container):
                 if outer_note is not None:
                     one_way = None
                 if one_way is None:
-                    if block is not None and not (in_heading or target_in_toc) and \
+                    if block is not None and (note_link(a) or not (in_heading or target_in_toc)) and \
                             in_running_text(a) and (MARKER.fullmatch(ntext(a)) or (
                                 is_superscript(a) and label_kind(ntext(a)))):
                         other_citations.append((n, a, tgt[0], block, tgt[1]))
+                    # a reference marked the FB2 way, to an unmarked paragraph or section that repeats its label
+                    if note_link(a) and outer_note is None and block is not None and (supped or not in_heading) and \
+                            MARKER.fullmatch(ntext(a)) and \
+                            order[a] < order[block] and \
+                            at_document_start(target, block) and not typed_otherwise(a, target, block) and \
+                            not opens_section(block, listed=False) and (
+                                labelled_paragraph(block, marker_text(a)) or
+                                # (a plain number leading to a numbered section is as likely "see chapter 1")
+                                (is_superscript(a) or BRACKETED.match(re.sub(r'\s+', '', text_of(a)))) and
+                                labelled_section(block, marker_text(a))):
+                        fb2_links.append((n, a, tgt[0], block, tgt[1]))
                     continue
                 block = one_way
             toc_exempt = reshaped_fb2 or (not two_way and titled_block is not None)
-            if target_in_toc and not toc_exempt:
-                continue
-            if not declared and contents_destination(block, toc, tgt[0],
-                                                     skip_self=toc_exempt and (local(block) in HEADINGS or reshaped_fb2)):
-                continue  # the contents points at the block, or at a wrapper around it: a chapter
+            if (target_in_toc and not toc_exempt) or (not declared and contents_destination(
+                    block, toc, tgt[0], skip_self=toc_exempt and (local(block) in HEADINGS or reshaped_fb2))):
+                # the contents points at the block, or at a wrapper around it: a chapter, or the first of a list
+                # of notes marked the FB2 way (told apart below)
+                if not (note_link(a) and two_way):
+                    continue
+                in_contents.add(id(a))
             if len(note_text(block)) > MAX_NOTE_TEXT:
                 continue
             # a note holds a heading only as its leading label ("1"); a block with a real heading is a chapter or
             # a section (calibre's FB2 heading notes are the heading's siblings and are not checked here)
-            if local(block) not in HEADINGS and not declared and not reshaped_fb2 and (
-                    has_title(block, toc, tgt[0]) or declared_section(block) or (
-                        a in WHOLE_FILE and any(declared_section(x) for x in block.iterancestors()))):
-                continue
+            if local(block) not in HEADINGS and not declared and not reshaped_fb2:
+                titled = has_title(block, toc, tgt[0])
+                if titled and note_link(a) and two_way and not has_title(block):
+                    in_contents.add(id(a))  # only the contents gives its number a title: as above
+                    titled = False
+                if titled or declared_section(block) or (
+                        a in WHOLE_FILE and any(declared_section(x) for x in block.iterancestors())):
+                    continue
             if block is a or a in note_elements(block):
                 continue
             # which of two linked links is the reference: the one the book types as a noteref; else the one that
@@ -1142,7 +1289,8 @@ def find_pairs(container):
                 elif a_open != b_open:
                     if a_open:
                         continue
-                elif symmetric and not declared:
+                elif symmetric and not declared and not (
+                        note_link(a) and note_label and not any(note_link(b) for b in backs)):
                     # Equal positions leave the direction ambiguous. A superscript backlink can
                     # otherwise make a reader hide the entire paragraph containing its citation.
                     continue
@@ -1156,11 +1304,36 @@ def find_pairs(container):
             pairs.append((n, a, tgt[0], block, tgt[1]))
     # a file the contents lists whole, opening with the target of a lone link, is a chapter
     # notes referenced from other files; a chapter's own footnotes are referenced from inside it
+    # (a note an earlier run made of one-way FB2 links says nothing about the other links to its file)
+    made = {block for n, a, tn, block, frag in pairs if note_link(a) and (
+        ('noteref' in types_of(a) and is_note(block)) or any(
+            re.fullmatch(r'fnref-(?:%s)(?:-\d+)?' % '|'.join(map(re.escape, [*targets_of(block), 'note'])), i)
+            for i in ref_ids(a)))}
     per_file = {}
     for n, a, tn, block, frag in pairs:
-        if n != tn:
+        if n != tn and block not in made and id(a) not in in_contents:
             per_file.setdefault(tn, set()).add(frag)
-    pairs = [p for p in pairs if not (id(p[1]) in chapter_like and len(per_file.get(p[2], ())) <= 1)]
+    # links marked the FB2 way count every citation of their notes, so that the next run counts the same
+    fb2_blocks = {p[3] for p in fb2_links}
+    fb2_file = {}
+    for n, a, tn, block, frag in pairs + fb2_links + [p for p in opening_links + other_citations if p[3] in fb2_blocks]:
+        if n != tn:
+            fb2_file.setdefault(tn, set()).add(frag)
+    in_contents |= {id(p[1]) for p in pairs if id(p[1]) in chapter_like and
+                    len((fb2_file if note_link(p[1]) else per_file).get(p[2], ())) <= 1}
+    in_contents |= {id(a) for n, a, tn, block, frag in fb2_links if opens_section(block) or (
+        (tn, None) in toc and at_document_start(block, bodies.get(tn)) and len(fb2_file.get(tn, ())) <= 1)}
+    # the contents may also point at a list of notes, and so at the first of them: another one comes right after it
+    # (last first, so that a row of listed notes before one that is not listed is found in one run)
+    fb2_other = {p[3] for p in pairs + fb2_links if note_link(p[1]) and id(p[1]) not in in_contents}
+    for n, a, tn, block, frag in sorted(pairs + fb2_links, key=lambda p: order[p[3]], reverse=True):
+        if note_link(a) and block not in fb2_other and before_a_note(tn, block, fb2_other, bodies, spine):
+            fb2_other.add(block)
+
+    def chapter(link):
+        return id(link[1]) in in_contents and not (note_link(link[1]) and link[3] in fb2_other)
+    pairs = [p for p in pairs if not chapter(p)]
+    fb2_links = [p for p in fb2_links if not chapter(p)]
     # a block that holds several notes (one <div> around all of them) cannot be one pop-up
     # (only references that qualify count: index entries and page links also point into notes)
     # (a label standing alone points at the declared note itself or at the empty anchor that opens it: never at
@@ -1198,16 +1371,43 @@ def find_pairs(container):
         if not lists[dl]:
             bad.add(b)
     pairs = [p for p in pairs if p[3] not in bad]
+    fb2_notes = set()
+    if fb2_links:
+        # links marked the FB2 way add notes only where no rule above found one
+        known = shared | {p[3] for p in pairs}
+        held = {x for b in known for x in (*b.iterancestors(), *note_elements(b))}
+        # a block around a reference whose own note links back to it stays text: inside a note that reference
+        # would no longer count
+        returns = {}
+        for n, a, tn, block, frag in pairs:
+            if block not in returns:
+                returns[block] = {resolve(container, tn, b.get('href')) for b in note_elements(block)
+                                  if local(b) == 'a' and b.get('href')}
+            if any((n, i) in returns[block] for i in ref_ids(a)):
+                held.update(a.iterancestors())
+        for n, a, tn, block, frag in sorted(fb2_links, key=lambda p: order[p[1]]):
+            if a not in inside and block not in held:
+                fb2_notes.add(block)
+                held.update(x for x in (*block.iterancestors(), *block.iter()) if x is not block)
+                inside.update(block.iter())
+        pairs += [p for p in fb2_links if p[3] in fb2_notes and p[1] not in inside]
+        pairs.sort(key=lambda p: order[p[1]])
+        # once such a note is marked, a plain link that opens its paragraph counts as a citation of it
+        other_citations += [p for p in opening_links if p[3] in fb2_notes]
     if other_citations:
         # A note may link back to just one citation. Other occurrences of the same marker in prose
         # can cite it too, once an independent pair confirms the exact destination.
         confirmed = {(tn, f, block, ntext(a)) for n, a, tn, block, frag in pairs
                      for f in [frag, *targets_of(block)]}
+        paired = {p[1] for p in pairs}
+        fb2_inside = {x for b in fb2_notes for x in b.iter()}
         for n, a, tn, block, frag in other_citations:
-            if (tn, frag, block, ntext(a)) in confirmed and (
-                    a not in inside or (styled_note(block) and not opens_block(a) and block not in a.iterancestors())):
+            styled = styled_note(block) or note_class(block) and (block in fb2_notes or a in fb2_inside or note_link(a))
+            if a not in paired and (tn, frag, block, ntext(a)) in confirmed and (
+                    a not in inside or (styled and not opens_block(a) and block not in a.iterancestors())):
                 pairs.append((n, a, tn, block, frag))
         pairs.sort(key=lambda p: order[p[1]])
+    NESTED.update(p[1] for p in pairs if p[1] in inside)
     return [p[:4] for p in pairs], len(shared)
 
 
@@ -1907,10 +2107,22 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
             break
         if dry:
             return True
-        kept[:0] = [i for x in h.iter() for i in targets_of(x)]
+        # the ids that links marked the FB2 way lead to stay on the whole note: the next run would take an anchor
+        # in its first paragraph for a note of that paragraph alone
+        cited = {resolve(container, m, r.get('href')) for m, r in cites if note_link(r)} \
+            if h is first and h.getparent() is note else ()
+        landed = [i for x in h.iter() for i in targets_of(x) if (tn, i) in cited]
+        kept[:0] = [i for x in h.iter() for i in targets_of(x) if i not in landed]
         returned.extend(resolve(container, tn, x.get('href')) for x in h.iter('{%s}a' % XHTML_NS)
                         if links_back(container, tn, x, refs))
         remove_keeping_tail(h)
+        for i in landed:
+            if note.get('id'):
+                anchor = etree.Element('{%s}a' % XHTML_NS)
+                anchor.set('id', i)
+                note.insert(0, anchor)
+            else:
+                note.set('id', i)
         changed = True
     # 3. the note starts with its number as a link back
     def own_mark(link):
@@ -1950,7 +2162,14 @@ def tidy_note(container, note, tn, cites, *, mark, dry=False, continuations=()):
         # else the first one
         returned = returned or [resolve(container, tn, x.get('href')) for part in (note, *descriptions)
                                 for x in part.iter('{%s}a' % XHTML_NS) if links_back(container, tn, x, refs)]
-        n, a = next(((m, r) for m, r in cites if any((m, i) in returned for i in ref_ids(r))), (n, a))
+        # (of links marked the FB2 way, one the next run takes for a reference: not one inside another note, nor a
+        # plain link that opens its paragraph or stands in a heading, unless this run types it; one in a further
+        # paragraph of another note only when there is no other)
+        fit = [(m, r) for m, r in cites if note_link(r) and r not in NESTED and (
+            is_superscript(r) or not (opens_block(r) or any(local(x) in HEADINGS for x in r.iterancestors())))]
+        typed = [(m, r) for m, r in cites if mark and note_link(r)]
+        first = next((c for c in fit + typed if c[1] not in GROUPED), next(iter(fit), (n, a)))
+        n, a = next(((m, r) for m, r in cites if any((m, i) in returned for i in ref_ids(r))), first)
         number = number or marker_text(a)  # an image-only first citation prints no label: take this one's
         rid = next((i for i in sorted(ref_ids(a)) if (n, i) in returned), None) or next(iter(ref_ids(a)), None)
         if rid is None:
@@ -2443,6 +2662,9 @@ def grouped_notes(container):
         pairs = [p for p in pairs if p[3] not in bare]
         for block in bare:
             groups.pop(block, None)
+    more = {el for following in groups.values() for el in following}
+    GROUPED.clear()
+    GROUPED.update(p[1] for p in pairs if any(x in more for x in p[1].iterancestors()))
     return pairs, shared, groups
 
 

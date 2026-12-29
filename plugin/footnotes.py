@@ -2462,6 +2462,11 @@ def add_note_markup(container, epub_version):
     return epub_version == '3'
 
 
+def log_unchanged(pairs, log):
+    log('Pop-up Footnotes: found %d footnote links, %d notes, nothing to change' % (
+        len({p[1] for p in pairs}), len({p[3] for p in pairs})))
+
+
 def fix_container(container, log=print, epub_version=None):
     """Return counts of processed references and notes. A book requiring no changes stays untouched."""
     from calibre.ebooks.oeb.parse_utils import ensure_namespace_prefixes
@@ -2477,6 +2482,7 @@ def fix_container(container, log=print, epub_version=None):
     if mark and container.opf_version_parsed.major < 3:
         if not todo and not groups and not any(tidy_note(container, note, tn, cites, mark=mark, dry=True)
                                 for note, tn, cites in by_note(container, pairs, marked=True)):
+            log_unchanged(pairs, log)
             return 0, 0
         upgrade_book(container, lambda m: None, remove_ncx=False)
         # the upgrade re-parses and replaces documents; find the pairs again on the new trees
@@ -2545,6 +2551,8 @@ def fix_container(container, log=print, epub_version=None):
             root = ensure_namespace_prefixes(container.parsed(n), {'epub': EPUB_NS})
             container.replace(n, root)
         container.dirty(n)
+    if pairs and not processed_refs:  # (the upgrade above can leave no pairs)
+        log_unchanged(pairs, log)
     return len(processed_refs), len({block for n, a, tn, block in pairs if a in processed_refs})
 
 
@@ -2592,6 +2600,7 @@ def main(args):
     import argparse
     import json
     import os
+    import sys
     import tempfile
     if args and args[0] == '--':
         args = args[1:]
@@ -2607,6 +2616,10 @@ def main(args):
     if not paths or (options.command == 'fix' and len(paths) != 2) or (options.command == 'fixall' and len(paths) < 2):
         parser.print_usage()
         return 2
+
+    def log(message):  # stdout carries the JSON
+        print(message, file=sys.stderr)
+
     status = 0
     if options.command == 'survey':
         for p in paths:
@@ -2619,9 +2632,9 @@ def main(args):
     elif options.command == 'fix':
         src, dst = paths
         if os.path.exists(dst):
-            print('refusing to overwrite %s' % dst)
+            log('refusing to overwrite %s' % dst)
             return 2
-        pairs, notes = fix_file(src, dst, epub_version=options.epub_version)
+        pairs, notes = fix_file(src, dst, log=log, epub_version=options.epub_version)
         print(json.dumps({'pairs': pairs, 'notes': notes}))
         # nothing written: exit non-zero so "fix A B && calibredb add_format ID B" stops
         status = 0 if pairs else 3
@@ -2635,7 +2648,7 @@ def main(args):
                 name = '%s-%d%s' % (base, k, ext)
             used.add(name)
             try:
-                pairs, notes = fix_file(p, os.path.join(outdir, name), epub_version=options.epub_version)
+                pairs, notes = fix_file(p, os.path.join(outdir, name), log=log, epub_version=options.epub_version)
                 print(json.dumps({'file': p, 'out': os.path.join(outdir, name) if pairs else None,
                                   'pairs': pairs, 'notes': notes}, ensure_ascii=False))
             except Exception as e:

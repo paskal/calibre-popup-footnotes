@@ -14,6 +14,8 @@ In calibre, open **Preferences → Output options → EPUB output**, set **EPUB 
 
 ![calibre's Preferences, EPUB output page, with the "EPUB version" setting at the bottom](https://github.com/user-attachments/assets/31b38ed6-f119-465d-aa88-b1220523bfa5)
 
+To see what the plugin did, open the details of the conversion job in calibre and look for a line beginning with "Pop-up Footnotes:". It gives the number of footnote links processed, or ends with "nothing to change" when the notes are already prepared for the chosen EPUB version, by the publisher or by the plugin when the book was added or converted before. With EPUB version 2, changing the setting to 3 can still add footnote markup. If there is no such line, the plugin did not run, recognised no footnotes or skipped them (several notes in one block, or a note that is too long). Version 1.3.1 and earlier also print no line when there is nothing to change.
+
 ## What it does
 
 The plugin runs on every EPUB or AZW3 file added to the library, and on the final file of every conversion to EPUB or AZW3. That includes the conversion calibre performs before emailing a book. For each book it:

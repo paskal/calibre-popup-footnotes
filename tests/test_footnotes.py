@@ -2050,6 +2050,44 @@ class Footnotes(unittest.TestCase):
         ])
         self.assertEqual(pairs, 1)
 
+    def test_a_book_with_nothing_to_change_is_reported(self):
+        text = '<p>Words <a id="r1" href="notes.html#n1">1</a> and <a href="notes.html#n1">1</a>.</p>'
+        note = '<p id="n1"><a href="text.html#r1">1</a> The note.</p>'
+        typed = [text.replace('<a ', '<a %s epub:type="noteref" ' % EP),
+                 '<aside %s epub:type="footnote"%s</aside>' % (EP, note[2:-4])]
+        for name, docs, version in (('reshaped in EPUB 2', [text, note], '2'), ('marked in EPUB 2', typed, '3')):
+            with self.subTest(name):
+                src, again, lines = self.path('a%s.epub' % version), self.path('b%s.epub' % version), []
+                make_epub(src, list(zip(('text.html', 'notes.html'), docs)))
+                self.assertEqual(footnotes.fix_file(src, again, log=lines.append, epub_version=version), (0, 0))
+                self.assertEqual(lines, ['Pop-up Footnotes: found 2 footnote links, 1 notes, nothing to change'])
+
+    def test_a_changed_book_is_not_reported_as_unchanged(self):
+        lines = []
+        make_epub(self.path('a.epub'), [('text.html', '<p>Words <a id="r1" href="notes.html#n1">1</a>.</p>'),
+                                        ('notes.html', '<p id="n1">1. The note. <a href="text.html#r1">back</a></p>')])
+        self.assertEqual(footnotes.fix_file(self.path('a.epub'), self.path('b.epub'), log=lines.append, epub_version='3'), (1, 1))
+        self.assertEqual(lines, [])
+
+    def test_a_note_lost_in_the_upgrade_to_epub3_is_not_reported(self):
+        made, src, lines = self.path('made.epub'), self.path('a.epub'), []
+        make_epub(made, [('text.html', '<p>A word<a id="r1" href="note1.html"><sup>1</sup></a> and more.</p>'),
+                         ('note1.html', '<div><p><a id="pg9"></a>1 The note. <a href="text.html#r1">Back</a></p></div>')])
+        page = ('</navMap><pageList><navLabel><text>Pages</text></navLabel><pageTarget id="p9" type="normal" value="9" playOrder="9">'
+                '<navLabel><text>9</text></navLabel><content src="note1.html#pg9"/></pageTarget></pageList>')
+        with zipfile.ZipFile(made) as old, zipfile.ZipFile(src, 'w') as new:
+            for item in old.infolist():
+                data = old.read(item)
+                new.writestr(item, data.replace(b'</navMap>', page.encode()) if item.filename == 'toc.ncx' else data)
+        self.assertEqual(footnotes.fix_file(src, self.path('b.epub'), log=lines.append, epub_version='3'), (0, 0))
+        self.assertEqual(lines, [])
+
+    def test_a_book_without_notes_is_not_reported(self):
+        lines = []
+        make_epub(self.path('a.epub'), [('text.html', '<p>Words <a href="notes.html#n1">see there</a>.</p>'), ('notes.html', '<p id="n1">More.</p>')])
+        self.assertEqual(footnotes.fix_file(self.path('a.epub'), self.path('b.epub'), log=lines.append, epub_version='3'), (0, 0))
+        self.assertEqual(lines, [])
+
     def test_block_holding_several_notes_is_skipped(self):
         pairs, _, _ = self.fix([
             ('text.html', '<p>A<a id="r1" href="notes.html#n1">1</a> B<a id="r2" href="notes.html#n2">2</a></p>'),
@@ -4481,11 +4519,20 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(status, 3)
         self.assertFalse(os.path.exists(dst))
 
+    def test_messages_do_not_mix_with_the_json(self):
+        src = self.book('in.epub', TWO_WAY)
+        dst, err = os.path.join(self.tmp.name, 'fixed.epub'), io.StringIO()
+        self.run_main('--epub-version', '3', 'fix', src, dst)
+        for command in ('fix', dst, dst + '.again.epub'), ('fixall', self.tmp.name, dst):
+            with self.subTest(command[0]), contextlib.redirect_stderr(err):
+                self.assertEqual(json.loads(self.run_main('--epub-version', '3', *command)[1])['pairs'], 0)
+        self.assertEqual(err.getvalue().count('nothing to change\n'), 2)
+
     def test_fix_refuses_to_overwrite(self):
         src = self.book('book.epub', TWO_WAY)
         dst = self.book('fixed.epub', [('text.html', '<p>Old.</p>')])
-        status, _ = self.run_main('fix', src, dst)
-        self.assertEqual(status, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_main('fix', src, dst), (2, ''))
 
     def test_version_override_for_fix_fixall_and_survey(self):
         src = self.book('in.epub', TWO_WAY)

@@ -61,6 +61,8 @@ check "conversion to EPUB" "$(epub_refs "$tmp/on.epub")" 2
 check "requested EPUB version" "$(epub_version "$tmp/on.epub")" 3.0
 "${bin}ebook-convert" "$tmp/sample.epub" "$tmp/on.azw3" >/dev/null 2>&1
 check "AZW3 with EPUB version 3" "$(azw3_notes "$tmp/on.azw3")" 2
+check "job details of a book already marked" "$("${bin}ebook-convert" "$tmp/on.azw3" "$tmp/again.azw3" 2>&1 | grep "^Pop-up Footnotes")" \
+	"Pop-up Footnotes: found 2 footnote links, 2 notes, nothing to change"
 # calibredb refuses to run while the calibre GUI is open, even on another library
 if "${bin}calibredb" --with-library "$tmp/library" add "$tmp/sample.epub" >"$tmp/add.log" 2>&1; then
 	check "adding to a library" "$(epub_refs "$(find "$tmp/library" -name '*.epub')")" 2

@@ -2236,6 +2236,59 @@ class Footnotes(unittest.TestCase):
                 self.assertEqual(self.fix(docs, [('Start', 'text.html'), ('1', 'notes1.html'), ('2', 'notes2.html')])[:2],
                                  (3 if more else 2, 2))
 
+    def test_styled_symbol_notes_the_contents_lists(self):
+        text = '<h1>One</h1><p>Words<a id="r1" href="notes.html#%s1"%s>*</a> here<a id="r2" href="notes.html#%s2"%s>*</a>.</p>'
+        note = '<p class="%s" id="n%d"><a href="text.html#r%d"><sup>*</sup></a> Note %d.</p>'
+        for name, cls, wrap, to, target, kind, want in (
+                ('the first note', 'footnote', '%s', 'n', '#n1', '', (2, 2)), ('every note', 'footnote', '%s', 'n', '#n1 #n2', '', (2, 2)),
+                ('a wrapper of one note', 'footnote', '<div id="w1"><div>%s</div></div>', 'n', '#w1', '', (1, 1)),
+                ('a link to the wrapper', 'footnote', '<div id="w1"><div>%s</div></div>', 'w', '#w1', '', (1, 1)),
+                ('a file of one note', 'footnote', '%s', 'n', '#', '', (1, 1)),
+                ('links with a type', 'footnote', '%s', 'n', '#n1 #n2', ' type="note"', (2, 2)),
+                ('no footnote class', 'text', '%s', 'n', '#n1', '', (1, 1))):
+            count = 1 if want == (1, 1) and cls == 'footnote' else 2
+            docs = [('text.html', text % (to, kind, to, kind)), ('notes.html', wrap % ''.join(note % (cls, k, k, k) for k in range(1, count + 1)))]
+            toc = [('One', 'text.html')] + [('Entry %d' % k, ('notes.html' + t).rstrip('#')) for k, t in enumerate(target.split())]
+            for versions in ('33', '23'):
+                with self.subTest(name, versions=versions):
+                    self.assertIn(want, self.run_versions(docs, toc, versions)[0])
+
+    def test_styled_text_the_contents_lists_is_no_note(self):
+        for name, label, block in (
+                ('a chapter', '%d', '<p class="note" id="c%d"><a href="contents.html#t%d">%s</a> Main text.</p><p class="note">More.</p>'),
+                ('a number line', '%d', '<p class="note" id="c%d"><a href="contents.html#t%d">%s</a></p><p>Main text.</p>'),
+                ('a line of symbols', '***', '<p class="note" id="c%d"><a href="contents.html#t%d">%s</a></p><p class="note">Main text.</p>'),
+                ('an icon', '<img src="up.png" alt=""/>', '<p class="note" id="c%d"><a href="contents.html#t%d">%s</a> Main text.</p><p class="note">More.</p>'),
+                ('a title for a label', '*', '<p class="note" id="c%d"><a href="contents.html#t%d">Note<!--%s--></a></p><p>Main text.</p>'),
+                ('a styled line at the top', '*', '<div id="c%d"><p class="note"><a href="contents.html#t%d">%s</a></p><p>The river.</p><p>The sea.</p></div>'),
+                ('a styled line at the end', '*', '<div id="c%d"><p>The river.</p><p>The sea.</p><p class="note"><a href="contents.html#t%d">%s</a></p></div>')):
+            mark = lambda k: label % k if '%' in label else label
+            docs = [('contents.html', '<h1>Contents</h1>' + ''.join('<p>Chapter, page <sup><a id="t%d" href="text.html#c%d">%s</a></sup></p>' % (k, k, mark(k)) for k in (1, 2))),
+                    ('text.html', ''.join(block % (k, k, mark(k)) for k in (1, 2)))]
+            toc = [('Contents', 'contents.html')] + [('Chapter', 'text.html#c%d' % k) for k in (1, 2)]
+            for versions in ('33', '23'):
+                with self.subTest(name, versions=versions):
+                    self.assertEqual(self.run_versions(docs, toc, versions)[0], [(0, 0), (0, 0)])
+
+    def test_listed_symbol_note_beside_a_chapter(self):
+        note = '<p class="footnote" id="n1"><a href="one.html#r1">*</a> Note.</p>'
+        for name, link, chapter, last, target in (
+                ('the note right after it', ' type="note"', '<a href="contents.html#t1">2</a>', None, '#n1'), ('the note', '', '<a href="contents.html#t1">2</a>', note, '#n1'),
+                ('its wrapper', '', '<a href="contents.html#t1">2</a>', '<div id="w1">%s</div>' % note, '#w1'),
+                ('a link with a type', ' type="note"', '2.', note, '#n1')):
+            docs = [('contents.html', '<h1>Contents</h1><p>Chapter, page <a id="t1" href="text.html#c2"%s>2</a></p>' % link),
+                    ('one.html', '<h1>One</h1><p>Words<a id="r1"%s href="text.html#n1"><sup>*</sup></a> here.</p>' % ('' if last else link)),
+                    ('text.html', '<p id="c2">%s Main text.</p>%s' % (chapter, '<p>More.</p>' + last if last else note))]
+            toc = [('Contents', 'contents.html'), ('One', 'one.html'), ('Two', 'text.html' if last else 'text.html#c2'), ('Note', 'text.html' + target)]
+            with self.subTest(name):
+                self.assertEqual(self.run_versions(docs, toc, '333')[0], [(1, 1), (0, 0), (0, 0)])
+
+    def test_listed_symbol_note_of_several_paragraphs(self):
+        docs = [('text.html', '<p>Words<a id="r1" href="notes.html#n1"><sup>*</sup></a> here<a id="r2" href="notes.html#n2"><sup>†</sup></a>.</p>'),
+                ('notes.html', '<p class="footnote" id="n1"><a href="text.html#r1">*</a> One, see<a id="x1" href="notes.html#n2"><sup>†</sup></a>.</p>'
+                               '<p class="footnote">It goes on.</p><p id="n2"><a href="text.html#r2">†</a> Two.</p>')]
+        self.assertEqual(self.run_versions(docs, [('Text', 'text.html'), ('Notes', 'notes.html#n1')], '333')[0], [(2, 2), (0, 0), (0, 0)])
+
     def run_versions(self, docs, toc, versions):
         """Results of converting a book, and then each result, to the given EPUB versions, and the last book's files."""
         self.calls = getattr(self, 'calls', 0) + 1

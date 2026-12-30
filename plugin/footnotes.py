@@ -1100,7 +1100,7 @@ def find_pairs(container):
             back = resolve(container, dest[0], label.get('href')) if label is not None else None
             if back is not None and back[0] == n and back[1] in before:
                 SPLIT_REFS[a] = {back[1]}
-    chapter_like = set()
+    chapter_like, listed_symbols = set(), set()
     in_contents = set()
 
     pairs = []
@@ -1202,7 +1202,14 @@ def find_pairs(container):
             listed_note = publisher_ref and two_way and any(
                 any(styled_note(p) and only_body_content(p) and opening_link(p) is back for p in back.iterancestors())
                 for back in backs)
-            if two_way and not (declared or reshaped_fb2 or listed_note) and (tgt[0], None) in toc and at_document_start(block, body):
+            # calibre's AZW3 contents can point at the first note of a file, or at a wrapper around it. Chapters and
+            # sections have numbers: a paragraph styled as a note that opens with the reference's "*" is neither
+            symbol_note = two_way and note_label and re.fullmatch(r'\W+', marker_text(a)) and WORD.search(ntext(block)) and any(
+                any(styled_note(p) and opening_link(p) is back and (
+                    ntext(p) == ntext(block) or (is_note(block, marked=True) and p is lead_block(block)))
+                    for p in back.iterancestors()) for back in backs)
+            if two_way and not (declared or reshaped_fb2 or listed_note or symbol_note) and (tgt[0], None) in toc and at_document_start(
+                    block, body):
                 chapter_like.add(id(a))
             if outer_note is not None and two_way and not (nested_note_target(a, block) and opener in backs):
                 continue
@@ -1247,7 +1254,10 @@ def find_pairs(container):
                     continue
                 block = one_way
             toc_exempt = reshaped_fb2 or (not two_way and titled_block is not None)
-            if (target_in_toc and not toc_exempt) or (not declared and contents_destination(
+            if symbol_note:
+                if target_in_toc or contents_destination(block, toc, tgt[0]):
+                    listed_symbols.add(id(a))
+            elif (target_in_toc and not toc_exempt) or (not declared and contents_destination(
                     block, toc, tgt[0], skip_self=toc_exempt and (local(block) in HEADINGS or reshaped_fb2))):
                 # the contents points at the block, or at a wrapper around it: a chapter, or the first of a list
                 # of notes marked the FB2 way (told apart below)
@@ -1311,13 +1321,14 @@ def find_pairs(container):
             for i in ref_ids(a)))}
     per_file = {}
     for n, a, tn, block, frag in pairs:
-        if n != tn and block not in made and id(a) not in in_contents:
+        # (a listed symbol note says nothing about a numbered block beside it)
+        if n != tn and block not in made and id(a) not in in_contents and id(a) not in listed_symbols:
             per_file.setdefault(tn, set()).add(frag)
     # links marked the FB2 way count every citation of their notes, so that the next run counts the same
     fb2_blocks = {p[3] for p in fb2_links}
     fb2_file = {}
     for n, a, tn, block, frag in pairs + fb2_links + [p for p in opening_links + other_citations if p[3] in fb2_blocks]:
-        if n != tn:
+        if n != tn and id(a) not in listed_symbols:
             fb2_file.setdefault(tn, set()).add(frag)
     in_contents |= {id(p[1]) for p in pairs if id(p[1]) in chapter_like and
                     len((fb2_file if note_link(p[1]) else per_file).get(p[2], ())) <= 1}
@@ -1325,7 +1336,7 @@ def find_pairs(container):
         (tn, None) in toc and at_document_start(block, bodies.get(tn)) and len(fb2_file.get(tn, ())) <= 1)}
     # the contents may also point at a list of notes, and so at the first of them: another one comes right after it
     # (last first, so that a row of listed notes before one that is not listed is found in one run)
-    fb2_other = {p[3] for p in pairs + fb2_links if note_link(p[1]) and id(p[1]) not in in_contents}
+    fb2_other = {p[3] for p in pairs + fb2_links if note_link(p[1]) and id(p[1]) not in in_contents | listed_symbols}
     for n, a, tn, block, frag in sorted(pairs + fb2_links, key=lambda p: order[p[3]], reverse=True):
         if note_link(a) and block not in fb2_other and before_a_note(tn, block, fb2_other, bodies, spine):
             fb2_other.add(block)

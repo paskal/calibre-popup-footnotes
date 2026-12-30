@@ -94,6 +94,7 @@ Notes that are not recognised:
 - A note split into an anchor, a label and a text block when the anchor and the label are in different files.
 - A link containing several words before its mark, a word followed by a number in its own element (`Fig.<span>1</span>`), or an empty link whose number is supplied by CSS.
 - When `[923]` and `[924]` both point to one note labelled `[923, 924]`, only the first reference may be marked.
+- A note with a two-way link may be missed when the table of contents points at it or at a wrapper around it. calibre may add such a contents entry when it makes an AZW3. The plugin can still recognise the note if its label is a symbol such as `*`, linked back to the text at the start of a paragraph with a footnote class such as `class="footnote"`.
 - In an AZW3 conversion, calibre may add a note's definition list to the table of contents. The plugin can then mistake the list for a chapter and skip the note.
 
 Text that can be taken for a note, or joined to one:
@@ -103,6 +104,7 @@ Text that can be taken for a note, or joined to one:
 - Two notes in one block: two cited `<span>`s in one `<div>`, or a note written as text in a `<div>` followed by another in a child `<p>`.
 - Two notes in one paragraph can appear in the same pop-up, leaving the second reference as an ordinary link.
 - When a note cited by a one-way `type="note"` link has several paragraphs with no element around them all, the pop-up may hold only the first.
+- When a note's number and id are in a heading of their own, converting the book to EPUB 2 and the result to EPUB 3 may leave only the first paragraph of the note in the pop-up. Converting the original book to EPUB 3 keeps the whole note.
 - A quotation, verse or list can fall outside the pop-up. If the number and verse occupy separate list items, the pop-up may contain only the number.
 - Even inside a footnote wrapper, the plugin may omit later blocks if the combined text exceeds 6,000 characters or a block appears to start another note or section. A heading, an opening link or a label such as `[2]` can trigger this check. A note container that holds only its label (as an earlier version of the plugin left a note whose label has a line to itself) also keeps only that label; converting the original book again gives the whole note.
 - The plugin may mistake a label or a back link for prose and include the next paragraph of the wrapper in the pop-up. Examples include adjacent labels such as `XLI` and `XLIX`, a repeated Greek label with a separately formatted final `Σ`, `[ABC]/[DEF]` followed by a year, and a label followed by a "Back" link. With `ABC.ABC 1945. ↩`, the paragraph may first appear in the pop-up on a second conversion.
